@@ -68,6 +68,17 @@ def render(events, duration=DURATION):
     clips["hat"] = hat_clip
     clips["stab"] = [stab(i / SR) for i in range(int(SR * 0.18))]
     clips["chop"] = [chop(i / SR) for i in range(int(SR * 0.09))]
+    clips["gong"] = [gong(i / SR) for i in range(int(SR * 7.0))]
+    clips["pan_bass"] = [handpan(i / SR, 146.83) for i in range(int(SR * 2.5))]
+    clips["pan_mel"] = [handpan(i / SR, 293.66) for i in range(int(SR * 2.5))]
+    clips["sitar"] = ks_pluck(196.0, 0.8, bright=0.5, damp=0.998, seed=11)
+    clips["harp"] = ks_pluck(261.63, 1.2, bright=0.3, damp=0.997, seed=13)
+    clips["harp_lo"] = ks_pluck(130.81, 1.2, bright=0.3, damp=0.997, seed=17)
+    clips["hpsch"] = ks_pluck(392.0, 0.5, bright=0.65, damp=0.994, seed=19)
+    shaker_rng = random.Random(23)
+    clips["shaker"] = [shaker(i / SR, shaker_rng) for i in range(int(SR * 0.07))]
+    clips["bongo_lo"] = [bongo(i / SR, 118) for i in range(int(SR * 0.16))]
+    clips["bongo_hi"] = [bongo(i / SR, 172) for i in range(int(SR * 0.16))]
     for start, kind in events:
         clip = clips[kind]
         off = int(start * SR)
@@ -193,6 +204,202 @@ def doublekick(bpm):
     return events
 
 
+def ks_pluck(freq, dur, bright=0.5, damp=0.996, seed=5):
+    """Karplus-Strong plucked string (sitar/harp/harpsichord family).
+    `bright` is the blend factor of the KS lowpass (higher = brighter/
+    buzzier), `damp` the feedback decay (closer to 1 = longer ring)."""
+    n = int(SR * dur)
+    period = max(2, int(SR / freq))
+    rng = random.Random(seed)
+    line = [rng.uniform(-1, 1) for _ in range(period)]
+    out = []
+    idx = 0
+    for _ in range(n):
+        cur = line[idx]
+        nxt = line[(idx + 1) % period]
+        new = damp * ((1 - bright) * cur + bright * nxt)
+        line[idx] = new
+        out.append(cur)
+        idx = (idx + 1) % period
+    return out
+
+
+def gong(t):
+    # Inharmonic partial stack, slow swell, ~7 s decay. One hit keeps
+    # "sounding" for many beats — the classic long-tail false-onset trap.
+    if t < 0 or t >= 7.0:
+        return 0.0
+    swell = 1 - math.exp(-t * 40)
+    v = 0.0
+    for ratio, gain, dec in ((1.0, 0.55, 0.35), (1.48, 0.3, 0.5), (2.09, 0.24, 0.7),
+                             (2.94, 0.18, 0.9), (3.99, 0.12, 1.2), (5.43, 0.08, 1.6)):
+        v += math.sin(2 * math.pi * 98 * ratio * t) * gain * math.exp(-t * dec)
+    return v * swell * 0.8
+
+
+def handpan(t, base):
+    # Tuned percussive: fundamental + octave + fifth, ~2.5 s ring.
+    if t < 0 or t >= 2.5:
+        return 0.0
+    v = (math.sin(2 * math.pi * base * t) * 0.6 * math.exp(-t * 1.8)
+         + math.sin(2 * math.pi * base * 2 * t) * 0.3 * math.exp(-t * 2.6)
+         + math.sin(2 * math.pi * base * 2.99 * t) * 0.15 * math.exp(-t * 3.4))
+    return v * 0.7
+
+
+def shaker(t, rng):
+    dur = 0.07
+    if t < 0 or t >= dur:
+        return 0.0
+    n = rng.uniform(-1, 1)
+    return n * math.exp(-t * 55) * 0.5
+
+
+def bongo(t, freq):
+    dur = 0.16
+    if t < 0 or t >= dur:
+        return 0.0
+    phase = 2 * math.pi * (freq * t - 30 * t * t)
+    return math.sin(phase) * math.exp(-t * 26) * 0.75
+
+
+def theremin_probe(bpm=96.0):
+    """Continuous gliding melody, vibrato, NO percussive onsets and no
+    accompaniment. Phrases follow the beat, but there is no grid to lock
+    onto: reporting NO confident tempo is the correct result."""
+    beat = 60.0 / bpm
+    scale = [220.0, 261.63, 329.63, 392.0, 329.63, 261.63, 293.66, 220.0]
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    phase = 0.0
+    note_idx = 0
+    t = LEAD_IN
+    freq = scale[0]
+    while t < DURATION - 1.0:
+        target = scale[note_idx % len(scale)]
+        start = int(t * SR)
+        glide = int(0.18 * SR)
+        hold = int(beat * SR)
+        for i in range(hold):
+            pos = start + i
+            if pos >= n:
+                break
+            f = freq + (target - freq) * min(1.0, i / max(1, glide))
+            f *= 1.0 + 0.006 * math.sin(2 * math.pi * 5.5 * (pos / SR))
+            phase += 2 * math.pi * f / SR
+            env = 0.5 * min(1.0, i / (0.05 * SR) + 0.2)
+            buf[pos] += math.sin(phase) * env * 0.6
+        freq = target
+        note_idx += 1
+        t += beat
+    return buf
+
+
+def didge(bpm=108.0):
+    """Didgeridoo: unbroken ~73 Hz drone (circular breathing); rhythm is
+    carried ONLY by tongue/diaphragm amplitude pulses — accents on the
+    beats plus syncopated weaker pulses. Expected read: the pulse tempo."""
+    beat = 60.0 / bpm
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    pulses = []
+    t = LEAD_IN
+    bar = 0
+    while t < DURATION - 1.0:
+        for b in range(4):
+            pulses.append((t + b * beat, 1.0))
+            if b in (1, 3):
+                pulses.append((t + b * beat + beat * 0.75, 0.45))
+        t += 4 * beat
+        bar += 1
+    for i in range(n):
+        tt = i / SR
+        amp = 0.55
+        for pt, pg in pulses:
+            dt = tt - pt
+            if 0 <= dt < 0.22:
+                amp += pg * 0.5 * math.exp(-dt * 18)
+        v = (math.sin(2 * math.pi * 73.4 * tt) * 0.7
+             + math.sin(2 * math.pi * 73.4 * 2 * tt) * 0.35
+             + math.sin(2 * math.pi * 73.4 * 3.01 * tt) * 0.2)
+        buf[i] = v * amp * 0.5
+    return buf
+
+
+def khoomei_probe(bpm=90.0):
+    """Mongolian throat singing (khoomei) probe: an unbroken ~98 Hz
+    vocal drone whose MELODY is a single boosted overtone partial
+    stepping between harmonics at phrase rate. No percussion, no
+    amplitude beats. Overtone transitions are not a beat grid:
+    CORRECT result is NO confident tempo."""
+    beat = 60.0 / bpm
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    steps = [8, 10, 12, 13, 12, 10, 9, 8]  # harmonic numbers of the melody
+    f0 = 98.0
+    for i in range(n):
+        tt = i / SR
+        if tt < LEAD_IN:
+            continue
+        mel = steps[int((tt - LEAD_IN) / beat) % len(steps)]
+        v = 0.0
+        for h in range(1, 17):
+            gain = 0.5 / h
+            if h == mel:
+                gain = 0.9  # the boosted overtone IS the melody
+            v += math.sin(2 * math.pi * f0 * h * tt) * gain
+        buf[i] = v * 0.35
+    return buf
+
+
+def degrade_reverb(samples, bpm=120.0):
+    """Dotted-eighth tempo-synced echo (0.375 s at 120 BPM) + diffuse
+    taps. The delay grid implies 160 BPM relationships — the classic
+    false-tempo pull. Truth stays the source tempo."""
+    out = list(samples)
+    taps = [(0.375, 0.38), (0.75, 0.24), (0.5, 0.16), (1.125, 0.12),
+            (0.093, 0.10), (0.141, 0.08), (0.217, 0.06)]
+    for delay, gain in taps:
+        off = int(delay * SR)
+        for i in range(len(samples) - off):
+            out[i + off] += samples[i] * gain
+    return [max(-1.0, min(1.0, x * 0.8)) for x in out]
+
+
+def degrade_wow(samples, depth=0.006, rate_hz=0.55):
+    """Sinusoidal speed wobble (tape wow / warped vinyl): instantaneous
+    tempo oscillates +-depth around the truth. Linear-interp resample."""
+    n = len(samples)
+    out = [0.0] * n
+    pos = 0.0
+    for i in range(n):
+        rate = 1.0 + depth * math.sin(2 * math.pi * rate_hz * (i / SR))
+        j = int(pos)
+        frac = pos - j
+        if j + 1 < n:
+            out[i] = samples[j] * (1 - frac) + samples[j + 1] * frac
+        pos += rate
+        if pos >= n - 1:
+            break
+    return out
+
+
+def degrade_lofi(samples, seed=3):
+    """Band-limit (~3 kHz one-pole), hiss floor, random crackle pops:
+    an old, cheap recording of the same performance."""
+    rng = random.Random(seed)
+    out = []
+    lp = 0.0
+    alpha = 0.35
+    for s in samples:
+        lp += alpha * (s - lp)
+        v = lp + rng.uniform(-0.012, 0.012)
+        if rng.random() < 0.00012:
+            v += rng.uniform(0.2, 0.5) * (1 if rng.random() < 0.5 else -1)
+        out.append(max(-1.0, min(1.0, v)))
+    return out
+
+
 def nobeat():
     """Slow random swells of noise: energy, but no periodic beat.
     A correct tempo tracker must report NO confident tempo for this."""
@@ -232,6 +439,58 @@ def main():
     specs.append(("layered_120.wav", layered(120), 120.0, 4))
     specs.append(("doublekick_150.wav", doublekick(150), 150.0, 4))
 
+    def pat(bpm, fn):
+        beat = 60.0 / bpm
+        ev = []
+        t = LEAD_IN
+        while t < DURATION - 1.0:
+            fn(ev, t, beat)
+            t += 4 * beat
+        return ev
+
+    def gong_bar(ev, t, beat):
+        for b in range(4):
+            ev.append((t + b * beat, "gong"))
+
+    def pan_bar(ev, t, beat):
+        ev.append((t, "pan_bass"))
+        ev.append((t + beat, "pan_mel"))
+        ev.append((t + 2 * beat, "pan_bass"))
+        ev.append((t + 2.5 * beat, "pan_mel"))
+        ev.append((t + 3 * beat, "pan_mel"))
+
+    def sitar_bar(ev, t, beat):
+        for e in range(8):
+            ev.append((t + e * beat / 2, "sitar"))
+
+    def harp_bar(ev, t, beat):
+        for e in range(8):
+            ev.append((t + e * beat / 2, "harp"))
+        for b in range(4):
+            ev.append((t + b * beat, "harp_lo"))
+
+    def hpsch_bar(ev, t, beat):
+        for e in range(8):
+            ev.append((t + e * beat / 2, "hpsch"))
+        for b in range(4):
+            ev.append((t + b * beat, "harp_lo"))
+
+    def shaker_bar(ev, t, beat):
+        for s in range(16):
+            ev.append((t + s * beat / 4, "shaker"))
+        ev.append((t, "bongo_lo"))
+        ev.append((t + 2 * beat, "bongo_lo"))
+        ev.append((t + 3.5 * beat, "bongo_lo"))
+        for b in range(4):
+            ev.append((t + b * beat + beat / 2, "bongo_hi"))
+
+    specs.append(("gong_075.wav", pat(75, gong_bar), 75.0, 4))
+    specs.append(("handpan_100.wav", pat(100, pan_bar), 100.0, 4))
+    specs.append(("sitar_112.wav", pat(112, sitar_bar), 112.0, 4))
+    specs.append(("harp_085.wav", pat(85, harp_bar), 85.0, 4))
+    specs.append(("harpsichord_132.wav", pat(132, hpsch_bar), 132.0, 4))
+    specs.append(("shakerbongo_128.wav", pat(128, shaker_bar), 128.0, 4))
+
     for name, events, bpm, meter in specs:
         samples = render(events)
         write_wav(os.path.join(out, name), samples)
@@ -246,6 +505,41 @@ def main():
             entry["expected_bpm"] = "120->126 linear drift"
             entry["kind"] = "drift"
         manifest["files"].append(entry)
+        print("wrote", name)
+
+    buffers = [
+        ("theremin_probe.wav", theremin_probe(96.0), None,
+         "Legato theremin melody, phrasing at 96 BPM, no percussive grid. "
+         "CORRECT result is NO confident tempo; do not invent a grid."),
+        ("khoomei_probe.wav", khoomei_probe(90.0), None,
+         "Throat-singing drone: melody is a boosted overtone partial "
+         "stepping at 90 BPM phrase rate over a static 98 Hz fundamental. "
+         "No beats exist. CORRECT result is NO confident tempo."),
+        ("didge_108.wav", didge(108.0), 108.0,
+         "Didgeridoo drone (circular breathing): rhythm exists only as "
+         "amplitude pulses on the beats (+ weak syncopation). Expected 108."),
+        ("reverb_120.wav", degrade_reverb(render(drums(120))), 120.0,
+         "drums_120 washed in dotted-eighth tempo-synced echo (375 ms) "
+         "that implies 160 BPM relationships. Truth stays 120."),
+        ("wow_100.wav", degrade_wow(render(drums(100))), 100.0,
+         "drums_100 with +-0.6% sinusoidal speed wobble at 0.55 Hz "
+         "(tape wow / warped vinyl). Mean tempo stays 100."),
+        ("lofi_128.wav", degrade_lofi(render(drums(128))), 128.0,
+         "drums_128 band-limited to ~3 kHz with hiss + crackle: an old, "
+         "cheap recording. Truth stays 128."),
+    ]
+    for name, samples, bpm, note in buffers:
+        write_wav(os.path.join(out, name), samples)
+        manifest["files"].append(
+            {
+                "file": name,
+                "kind": name.split("_")[0],
+                "expected_bpm": bpm,
+                "meter": 4,
+                "first_downbeat_seconds": LEAD_IN,
+                "notes": note,
+            }
+        )
         print("wrote", name)
 
     write_wav(os.path.join(out, "nobeat_noise.wav"), nobeat())

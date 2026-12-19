@@ -115,6 +115,96 @@
       "first_downbeat_seconds": 0.5
     },
     {
+      "file": "gong_075.wav",
+      "kind": "gong",
+      "expected_bpm": 75.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "handpan_100.wav",
+      "kind": "handpan",
+      "expected_bpm": 100.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "sitar_112.wav",
+      "kind": "sitar",
+      "expected_bpm": 112.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "harp_085.wav",
+      "kind": "harp",
+      "expected_bpm": 85.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "harpsichord_132.wav",
+      "kind": "harpsichord",
+      "expected_bpm": 132.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "shakerbongo_128.wav",
+      "kind": "shakerbongo",
+      "expected_bpm": 128.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "theremin_probe.wav",
+      "kind": "theremin",
+      "expected_bpm": null,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Legato theremin melody, phrasing at 96 BPM, no percussive grid. CORRECT result is NO confident tempo; do not invent a grid."
+    },
+    {
+      "file": "khoomei_probe.wav",
+      "kind": "khoomei",
+      "expected_bpm": null,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Throat-singing drone: melody is a boosted overtone partial stepping at 90 BPM phrase rate over a static 98 Hz fundamental. No beats exist. CORRECT result is NO confident tempo."
+    },
+    {
+      "file": "didge_108.wav",
+      "kind": "didge",
+      "expected_bpm": 108.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Didgeridoo drone (circular breathing): rhythm exists only as amplitude pulses on the beats (+ weak syncopation). Expected 108."
+    },
+    {
+      "file": "reverb_120.wav",
+      "kind": "reverb",
+      "expected_bpm": 120.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "drums_120 washed in dotted-eighth tempo-synced echo (375 ms) that implies 160 BPM relationships. Truth stays 120."
+    },
+    {
+      "file": "wow_100.wav",
+      "kind": "wow",
+      "expected_bpm": 100.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "drums_100 with +-0.6% sinusoidal speed wobble at 0.55 Hz (tape wow / warped vinyl). Mean tempo stays 100."
+    },
+    {
+      "file": "lofi_128.wav",
+      "kind": "lofi",
+      "expected_bpm": 128.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "drums_128 band-limited to ~3 kHz with hiss + crackle: an old, cheap recording. Truth stays 128."
+    },
+    {
       "file": "nobeat_noise.wav",
       "kind": "nobeat",
       "expected_bpm": null,
