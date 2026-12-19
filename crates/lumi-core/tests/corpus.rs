@@ -1,0 +1,269 @@
+//! Ground-truth corpus tests for `BandAnalyzer` + `OnsetTempoTracker`.
+//!
+//! Reads `corpus/manifest.json` from the workspace root and runs every
+//! available WAV through the 1024-sample block pipeline:
+//! - Files with a numeric `expected_bpm`: estimate must be within ±2 BPM of
+//!   expected (or within ±2 BPM of an exact half/double with `octave_corrected`).
+//! - `nobeat_noise.wav`: estimate must be `None`.
+//! - If `corpus/` or any WAV is missing, skip gracefully.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use lumi_core::analyzer::Analyzer;
+use lumi_core::band_analyzer::BandAnalyzer;
+use lumi_core::input::PcmBlock;
+use lumi_core::onset_tempo::OnsetTempoTracker;
+use lumi_core::tempo::{TempoEstimate, TempoTracker};
+
+const BLOCK_FRAMES: usize = 1024;
+const BPM_TOLERANCE: f64 = 2.0;
+
+#[derive(Debug)]
+enum ExpectedBpm {
+    Numeric(f64),
+    Null,
+    Other,
+}
+
+#[derive(Debug)]
+struct ManifestEntry {
+    file: String,
+    expected_bpm: ExpectedBpm,
+}
+
+struct WavPcm {
+    sample_rate: u32,
+    channels: u16,
+    samples: Vec<f32>,
+}
+
+fn corpus_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
+}
+
+fn read_wav_pcm16(path: &Path) -> Result<WavPcm, String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".to_string());
+    }
+
+    let mut pos = 12_usize;
+    let mut sample_rate = None;
+    let mut channels = None;
+    let mut bits_per_sample = None;
+    let mut audio_format = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if pos + size > bytes.len() {
+            return Err("truncated WAV chunk".to_string());
+        }
+        let chunk = &bytes[pos..pos + size];
+        if id == b"fmt " && chunk.len() >= 16 {
+            audio_format = Some(u16::from_le_bytes(chunk[0..2].try_into().unwrap()));
+            channels = Some(u16::from_le_bytes(chunk[2..4].try_into().unwrap()));
+            sample_rate = Some(u32::from_le_bytes(chunk[4..8].try_into().unwrap()));
+            bits_per_sample = Some(u16::from_le_bytes(chunk[14..16].try_into().unwrap()));
+        } else if id == b"data" {
+            data_slice = Some(chunk);
+        }
+        pos += size + (size & 1);
+    }
+
+    if audio_format != Some(1) || bits_per_sample != Some(16) {
+        return Err("expected 16-bit PCM WAV".to_string());
+    }
+    let sample_rate = sample_rate.ok_or_else(|| "missing fmt chunk".to_string())?;
+    let channels = channels.ok_or_else(|| "missing channels".to_string())?;
+    let raw = data_slice.ok_or_else(|| "missing data chunk".to_string())?;
+
+    let mut samples = Vec::with_capacity(raw.len() / 2);
+    for &[lo, hi] in raw.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes([lo, hi]);
+        samples.push(f32::from(s) / 32768.0);
+    }
+
+    Ok(WavPcm {
+        sample_rate,
+        channels,
+        samples,
+    })
+}
+
+/// Minimal std-only parser for `corpus/manifest.json`'s `"files"` array.
+fn parse_manifest(text: &str) -> Vec<ManifestEntry> {
+    let Some(files_idx) = text.find("\"files\"") else {
+        return Vec::new();
+    };
+    let rest = &text[files_idx..];
+    let Some(arr_start) = rest.find('[') else {
+        return Vec::new();
+    };
+    let rest = &rest[arr_start + 1..];
+
+    let mut entries = Vec::new();
+    let mut cursor = 0_usize;
+    let bytes = rest.as_bytes();
+
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b']' => break,
+            b'{' => {
+                if let Some(end_rel) = rest[cursor..].find('}') {
+                    let obj = &rest[cursor + 1..cursor + end_rel];
+                    if let Some(file) = extract_json_string(obj, "file") {
+                        let expected_bpm = extract_expected_bpm(obj);
+                        entries.push(ManifestEntry { file, expected_bpm });
+                    }
+                    cursor += end_rel + 1;
+                } else {
+                    break;
+                }
+            }
+            _ => cursor += 1,
+        }
+    }
+
+    entries
+}
+
+fn extract_json_value<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let key_idx = obj.find(&needle)?;
+    let after_key = &obj[key_idx + needle.len()..];
+    let colon_idx = after_key.find(':')?;
+    let val = after_key[colon_idx + 1..].trim_start();
+    if let Some(stripped) = val.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        Some(&val[..end + 2])
+    } else {
+        let end = val
+            .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
+            .unwrap_or(val.len());
+        Some(&val[..end])
+    }
+}
+
+fn extract_json_string(obj: &str, key: &str) -> Option<String> {
+    let raw = extract_json_value(obj, key)?;
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
+}
+
+fn extract_expected_bpm(obj: &str) -> ExpectedBpm {
+    let Some(raw) = extract_json_value(obj, "expected_bpm") else {
+        return ExpectedBpm::Other;
+    };
+    if raw == "null" {
+        ExpectedBpm::Null
+    } else if raw.starts_with('"') {
+        ExpectedBpm::Other
+    } else if let Ok(v) = raw.parse::<f64>() {
+        ExpectedBpm::Numeric(v)
+    } else {
+        ExpectedBpm::Other
+    }
+}
+
+fn analyze_wav(path: &Path) -> Option<TempoEstimate> {
+    let wav = read_wav_pcm16(path).expect("valid 16-bit PCM WAV");
+    let mut analyzer = BandAnalyzer::new();
+    let mut tracker = OnsetTempoTracker::new();
+
+    let ch = usize::from(wav.channels);
+    let block_samples = BLOCK_FRAMES * ch;
+    let mut frame_offset = 0_usize;
+
+    for chunk in wav.samples.chunks(block_samples) {
+        let block = PcmBlock {
+            start: frame_offset as f64 / f64::from(wav.sample_rate),
+            sample_rate: wav.sample_rate,
+            channels: wav.channels,
+            samples: chunk.to_vec(),
+        };
+        let frame = analyzer.analyze(&block);
+        tracker.push(&frame);
+        frame_offset += chunk.len() / ch;
+    }
+
+    tracker.estimate()
+}
+
+#[test]
+fn corpus_tempo_matches_manifest() {
+    let dir = corpus_dir();
+    let manifest_path = dir.join("manifest.json");
+    let Ok(manifest_text) = fs::read_to_string(&manifest_path) else {
+        eprintln!(
+            "skipping corpus test: {} not found",
+            manifest_path.display()
+        );
+        return;
+    };
+
+    let entries = parse_manifest(&manifest_text);
+    assert!(
+        !entries.is_empty(),
+        "manifest.json parsed zero entries from {}",
+        manifest_path.display()
+    );
+
+    let mut tested = 0_usize;
+
+    for entry in &entries {
+        let wav_path = dir.join(&entry.file);
+        if !wav_path.exists() {
+            eprintln!("skipping missing corpus WAV: {}", wav_path.display());
+            continue;
+        }
+
+        let est = analyze_wav(&wav_path);
+
+        match entry.expected_bpm {
+            ExpectedBpm::Numeric(expected) => {
+                tested += 1;
+                let got = est.unwrap_or_else(|| {
+                    panic!(
+                        "{}: expected {:.1} BPM, got None (no confident tempo)",
+                        entry.file, expected
+                    )
+                });
+                let direct_ok = (got.bpm - expected).abs() <= BPM_TOLERANCE;
+                let octave_ok = got.octave_corrected
+                    && ((got.bpm - expected * 2.0).abs() <= BPM_TOLERANCE
+                        || (got.bpm - expected * 0.5).abs() <= BPM_TOLERANCE);
+                assert!(
+                    direct_ok || octave_ok,
+                    "{}: expected {:.1} BPM (±{:.1}, or half/double with octave_corrected), \
+                     got {:.2} BPM (conf={:.2}, octave_corrected={})",
+                    entry.file,
+                    expected,
+                    BPM_TOLERANCE,
+                    got.bpm,
+                    got.confidence.score(),
+                    got.octave_corrected
+                );
+            }
+            ExpectedBpm::Null if entry.file == "nobeat_noise.wav" => {
+                tested += 1;
+                assert!(
+                    est.is_none(),
+                    "{}: expected None (no confident tempo), got {:?}",
+                    entry.file,
+                    est
+                );
+            }
+            ExpectedBpm::Null | ExpectedBpm::Other => {
+                // Special cases (e.g. linear drift) are not asserted against a single fixed BPM here.
+            }
+        }
+    }
+
+    if tested == 0 {
+        eprintln!("skipping corpus assertions: no corpus WAV files present");
+    }
+}

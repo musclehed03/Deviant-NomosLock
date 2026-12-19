@@ -17,6 +17,7 @@
 //! - Std-only, bounded queues, no work that can stall a render path.
 
 pub mod analyzer;
+pub mod band_analyzer;
 pub mod clock;
 pub mod cue;
 pub mod dj;
@@ -24,10 +25,13 @@ pub mod input;
 pub mod key;
 pub mod latency;
 pub mod modulation;
+pub mod onset_tempo;
 pub mod spectrum;
 pub mod tempo;
 pub mod types;
 
+pub use band_analyzer::BandAnalyzer;
 pub use clock::{MusicalPosition, SongClock};
+pub use onset_tempo::OnsetTempoTracker;
 pub use tempo::TempoEstimate;
 pub use types::{Confidence, Meter, Seconds};
