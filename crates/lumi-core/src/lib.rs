@@ -32,6 +32,6 @@ pub mod types;
 
 pub use band_analyzer::BandAnalyzer;
 pub use clock::{MusicalPosition, SongClock};
-pub use onset_tempo::OnsetTempoTracker;
+pub use onset_tempo::{OnsetTempoTracker, TempoDecision};
 pub use tempo::TempoEstimate;
 pub use types::{Confidence, Meter, Seconds};
