@@ -101,6 +101,20 @@
       "first_downbeat_seconds": 0.5
     },
     {
+      "file": "layered_120.wav",
+      "kind": "layered",
+      "expected_bpm": 120.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "doublekick_150.wav",
+      "kind": "doublekick",
+      "expected_bpm": 150.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
       "file": "nobeat_noise.wav",
       "kind": "nobeat",
       "expected_bpm": null,

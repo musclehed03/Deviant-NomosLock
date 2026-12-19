@@ -66,6 +66,8 @@ def render(events, duration=DURATION):
         v, prev = hat(i / SR, hat_rng, prev)
         hat_clip.append(v)
     clips["hat"] = hat_clip
+    clips["stab"] = [stab(i / SR) for i in range(int(SR * 0.18))]
+    clips["chop"] = [chop(i / SR) for i in range(int(SR * 0.09))]
     for start, kind in events:
         clip = clips[kind]
         off = int(start * SR)
@@ -124,6 +126,73 @@ def drift_events(bpm_from, bpm_to):
     return events
 
 
+def stab(t, base=110.0):
+    # Broadband chord stab ("guitar hit"): harmonic stack with fast decay.
+    # Energy in ALL bands at once — models an instrument striking exactly
+    # on the beat alongside the kick (one beat, many layers).
+    dur = 0.18
+    if t < 0 or t >= dur:
+        return 0.0
+    v = 0.0
+    for mult, gain in ((1, 0.5), (2, 0.35), (3, 0.25), (4, 0.18), (5, 0.12)):
+        v += math.sin(2 * math.pi * base * mult * t) * gain
+    return v * math.exp(-t * 16) * 0.7
+
+
+def chop(t):
+    # Short offbeat guitar chop with modest low-band bleed (real guitar
+    # chords are not band-limited; some energy always reaches the lows).
+    dur = 0.09
+    if t < 0 or t >= dur:
+        return 0.0
+    v = math.sin(2 * math.pi * 220 * t) * 0.22 + math.sin(2 * math.pi * 440 * t) * 0.3
+    return v * math.exp(-t * 30) * 0.6
+
+
+def layered(bpm):
+    """Rock-beat layering test (Sonja's catch, 2026-12-19): kick + snare +
+    a full chord stab land on the SAME instant (one beat, several
+    instruments) and offbeat chops bleed into the low band between beats.
+    A correct tracker still reads exactly `bpm` — simultaneous hits must
+    coalesce to one onset, and bleed must not invent extra beats."""
+    beat = 60.0 / bpm
+    events = []
+    t = LEAD_IN
+    while t < DURATION - 1.0:
+        for b in range(4):
+            bt = t + b * beat
+            events.append((bt, "kick"))
+            events.append((bt, "stab"))
+            if b in (1, 3):
+                events.append((bt, "snare"))
+            events.append((bt + beat / 2, "hat"))
+            events.append((bt + beat / 2, "chop"))
+        t += 4 * beat
+    return events
+
+
+def doublekick(bpm):
+    """Reverse-guard test (Sonja's catch, 2026-12-19): every beat carries
+    a REAL double-kick — a second kick one 16th note later (~100 ms at
+    150 BPM, inside the analyzer's 120 ms refractory). Deduplication must
+    not erase the grid (tempo still reads `bpm`), and the doubles must
+    not shove the read to a wrong tempo either. Overcorrection and
+    undercorrection are both failures."""
+    beat = 60.0 / bpm
+    events = []
+    t = LEAD_IN
+    while t < DURATION - 1.0:
+        for b in range(4):
+            bt = t + b * beat
+            events.append((bt, "kick"))
+            events.append((bt + beat / 4, "kick"))  # the double
+            if b in (1, 3):
+                events.append((bt, "snare"))
+            events.append((bt + beat / 2, "hat"))
+        t += 4 * beat
+    return events
+
+
 def nobeat():
     """Slow random swells of noise: energy, but no periodic beat.
     A correct tempo tracker must report NO confident tempo for this."""
@@ -160,6 +229,8 @@ def main():
     specs.append(("waltz_090_3-4.wav", drums(90, meter=3), 90.0, 3))
     specs.append(("click_120.wav", clicks(120), 120.0, 4))
     specs.append(("drift_120_126.wav", drift_events(120, 126), None, 4))
+    specs.append(("layered_120.wav", layered(120), 120.0, 4))
+    specs.append(("doublekick_150.wav", doublekick(150), 150.0, 4))
 
     for name, events, bpm, meter in specs:
         samples = render(events)
