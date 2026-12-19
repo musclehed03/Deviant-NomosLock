@@ -1,0 +1,104 @@
+{
+  "sample_rate": 44100,
+  "lead_in_seconds": 0.5,
+  "files": [
+    {
+      "file": "drums_060.wav",
+      "kind": "drums",
+      "expected_bpm": 60.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_070.wav",
+      "kind": "drums",
+      "expected_bpm": 70.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_085.wav",
+      "kind": "drums",
+      "expected_bpm": 85.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_100.wav",
+      "kind": "drums",
+      "expected_bpm": 100.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_120.wav",
+      "kind": "drums",
+      "expected_bpm": 120.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_122.wav",
+      "kind": "drums",
+      "expected_bpm": 122.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_128.wav",
+      "kind": "drums",
+      "expected_bpm": 128.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_140.wav",
+      "kind": "drums",
+      "expected_bpm": 140.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_160.wav",
+      "kind": "drums",
+      "expected_bpm": 160.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drums_174.wav",
+      "kind": "drums",
+      "expected_bpm": 174.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "waltz_090_3-4.wav",
+      "kind": "waltz",
+      "expected_bpm": 90.0,
+      "meter": 3,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "click_120.wav",
+      "kind": "click",
+      "expected_bpm": 120.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "drift_120_126.wav",
+      "kind": "drift",
+      "expected_bpm": "120->126 linear drift",
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "nobeat_noise.wav",
+      "kind": "nobeat",
+      "expected_bpm": null,
+      "meter": 4,
+      "first_downbeat_seconds": null
+    }
+  ]
+}
