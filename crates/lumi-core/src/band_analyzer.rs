@@ -218,7 +218,11 @@ impl Analyzer for BandAnalyzer {
                 };
 
                 if refractory_clear {
-                    let strength = ((energy - baseline) / energy.max(1e-6)).clamp(0.0, 1.0);
+                    // Combine relative rise over baseline with absolute band energy
+                    // so loud kicks/snares carry higher strength than quiet hats.
+                    let rel_rise = ((energy - baseline) / energy.max(1e-6)).clamp(0.0, 1.0);
+                    let mag_scale = energy / (energy + 0.15);
+                    let strength = (rel_rise * mag_scale).clamp(0.0, 1.0);
                     onsets.push(Onset {
                         at: onset_time,
                         lane: lane as u8,

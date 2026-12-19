@@ -45,9 +45,13 @@ const MAX_CANDIDATES: usize = 12;
 /// Coalescing window (seconds) when merging multi-lane onsets for fallback.
 const ALL_LANE_MERGE_SECONDS: Seconds = 0.060;
 
-/// Relative explained-onset threshold required for an octave fold (2x or x/2)
-/// into the heartland to be accepted.
+/// Relative explained-strength threshold required for an octave fold (2x or x/2)
+/// candidate to be considered competitive with the raw best period.
 const OCTAVE_EXPLAINED_RATIO: f64 = 0.85;
+
+/// Relative margin in mean explained onset strength needed for one octave
+/// candidate to beat the other before falling back to the heartland tie-break.
+const MEAN_STRENGTH_MARGIN: f64 = 0.05;
 
 /// Tempo tracker driven by [`AnalysisFrame`] onsets.
 #[derive(Debug, Clone)]
@@ -119,14 +123,15 @@ impl OnsetTempoTracker {
     }
 
     fn recompute(&mut self) {
-        // Primary path: kick-lane (lane 0) onsets.
-        if let Some(est) = estimate_from_onsets(&self.kick_onsets) {
+        // Primary path: kick-lane (lane 0) onsets, with all-lane onsets as
+        // strength context during half/double disambiguation.
+        if let Some(est) = estimate_from_onsets(&self.kick_onsets, &self.all_onsets) {
             self.current = Some(est);
             return;
         }
         // Fallback when kicks are absent or slower than MIN_BPM (e.g. 3/4 waltz
         // with kick only on beat 1): evaluate coalesced all-lane onsets.
-        self.current = estimate_from_onsets(&self.all_onsets);
+        self.current = estimate_from_onsets(&self.all_onsets, &self.all_onsets);
     }
 }
 
@@ -176,12 +181,20 @@ impl TempoTracker for OnsetTempoTracker {
 #[derive(Debug, Clone, Copy)]
 struct CandidateEval {
     bpm: f64,
+    phase: Seconds,
     grid_score: f64,
     rank_score: f64,
 }
 
-fn estimate_from_onsets(onsets: &VecDeque<Onset>) -> Option<TempoEstimate> {
-    let n = onsets.len();
+fn in_heartland(bpm: f64) -> bool {
+    (HEARTLAND_MIN_BPM..=HEARTLAND_MAX_BPM).contains(&bpm)
+}
+
+fn estimate_from_onsets(
+    primary: &VecDeque<Onset>,
+    context: &VecDeque<Onset>,
+) -> Option<TempoEstimate> {
+    let n = primary.len();
     if n < MIN_ONSETS {
         return None;
     }
@@ -191,9 +204,9 @@ fn estimate_from_onsets(onsets: &VecDeque<Onset>) -> Option<TempoEstimate> {
     let mut any_ioi = false;
 
     for i in 0..n {
-        let a = onsets[i];
+        let a = primary[i];
         let max_j = (i + MAX_PAIR_LAG).min(n - 1);
-        for (j, &b) in onsets.iter().enumerate().take(max_j + 1).skip(i + 1) {
+        for (j, &b) in primary.iter().enumerate().take(max_j + 1).skip(i + 1) {
             let dt = b.at - a.at;
             if dt <= 0.0 {
                 continue;
@@ -206,7 +219,7 @@ fn estimate_from_onsets(onsets: &VecDeque<Onset>) -> Option<TempoEstimate> {
             let lag = (j - i) as f64;
             let pair_weight = (f64::from(a.strength) * f64::from(b.strength))
                 .sqrt()
-                .max(0.1)
+                .max(0.05)
                 / lag;
 
             let center = (bpm - MIN_BPM) / HIST_STEP_BPM;
@@ -246,42 +259,61 @@ fn estimate_from_onsets(onsets: &VecDeque<Onset>) -> Option<TempoEstimate> {
     peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
     peaks.truncate(MAX_CANDIDATES);
 
-    // 3. Score each candidate by how well it explains the onsets (with period refinement).
+    // 3. Score each candidate by strength-weighted explained onsets (with period refinement).
     let mut best: Option<CandidateEval> = None;
     for (bin, _) in peaks {
         let init_bpm = MIN_BPM + (bin as f64) * HIST_STEP_BPM;
-        let eval = evaluate_and_refine(onsets, init_bpm);
+        let eval = evaluate_and_refine(primary, init_bpm);
         match best {
             Some(cur) if eval.rank_score <= cur.rank_score => {}
             _ => best = Some(eval),
         }
     }
 
-    let mut winner = best?;
+    let raw_winner = best?;
+    let mut winner = raw_winner;
     let mut octave_corrected = false;
 
-    // 4. Half/double disambiguation toward the 70–170 BPM heartland.
-    if winner.bpm < HEARTLAND_MIN_BPM {
-        let doubled = winner.bpm * 2.0;
-        if doubled <= MAX_BPM {
-            let alt = evaluate_and_refine(onsets, doubled);
-            if alt.grid_score >= winner.grid_score * OCTAVE_EXPLAINED_RATIO {
-                winner = alt;
-                octave_corrected = true;
-            }
+    // 4. Strength-aware half/double disambiguation:
+    //    When 2x or x/2 explains the primary onsets nearly as well as the raw
+    //    best period, prefer the candidate whose explained onsets (across all
+    //    lanes) have higher mean strength. Use the 70–170 BPM heartland only as
+    //    the final tie-break.
+    let strength_ctx = if context.is_empty() { primary } else { context };
+    let octave_candidates = [raw_winner.bpm * 2.0, raw_winner.bpm * 0.5];
+
+    for alt_bpm in octave_candidates {
+        if !(MIN_BPM..=MAX_BPM).contains(&alt_bpm) {
+            continue;
         }
-    } else if winner.bpm > HEARTLAND_MAX_BPM {
-        let halved = winner.bpm * 0.5;
-        if halved >= MIN_BPM {
-            let alt = evaluate_and_refine(onsets, halved);
-            if alt.grid_score >= winner.grid_score * OCTAVE_EXPLAINED_RATIO {
-                winner = alt;
-                octave_corrected = true;
-            }
+        let alt = evaluate_and_refine(primary, alt_bpm);
+        if alt.grid_score < winner.grid_score * OCTAVE_EXPLAINED_RATIO {
+            continue;
+        }
+
+        let cur_mean = mean_explained_strength(strength_ctx, winner.bpm, winner.phase);
+        let alt_mean = mean_explained_strength(strength_ctx, alt.bpm, alt.phase);
+
+        let alt_wins_on_strength = alt_mean > cur_mean * (1.0 + MEAN_STRENGTH_MARGIN);
+        let cur_wins_on_strength = cur_mean > alt_mean * (1.0 + MEAN_STRENGTH_MARGIN);
+
+        let fold = if alt_wins_on_strength {
+            true
+        } else if cur_wins_on_strength {
+            false
+        } else {
+            // Mean strengths are effectively tied: break ties toward the heartland.
+            !in_heartland(winner.bpm) && in_heartland(alt.bpm)
+        };
+
+        if fold {
+            winner = alt;
+            octave_corrected = true;
+            break;
         }
     }
 
-    // 5. Confidence from the winning candidate's share of explained onsets,
+    // 5. Confidence from the winning candidate's share of explained onset strength,
     //    gently ramped for very small onset counts to reject sparse noise flukes.
     let sample_ramp = (n as f64 / 6.0).min(1.0);
     let conf = Confidence::new((winner.grid_score * sample_ramp) as f32);
@@ -350,24 +382,40 @@ fn score_at_bpm(onsets: &VecDeque<Onset>, bpm: f64) -> CandidateEval {
     let phi = circular_mean_phase(onsets, period);
     let tol = phase_tolerance_cycles(period);
 
-    // Graded phase alignment: 1.0 for dead-on, tapering linearly to 0.0 at tol.
-    let mut explained = 0.0_f64;
+    // Strength-weighted phase alignment: each explained onset contributes its
+    // strength scaled linearly by proximity to the grid.
+    let mut total_strength = 0.0_f64;
+    let mut explained_strength = 0.0_f64;
     for o in onsets {
+        let w = f64::from(o.strength).max(0.05);
+        total_strength += w;
         let cyc = ((o.at - phi) / period).rem_euclid(1.0);
         let dist = cyc.min(1.0 - cyc);
         if dist <= tol {
-            explained += 1.0 - (dist / tol);
+            explained_strength += w * (1.0 - (dist / tol));
         }
     }
-    let grid_score = explained / (onsets.len() as f64);
+    let grid_score = if total_strength > 0.0 {
+        explained_strength / total_strength
+    } else {
+        0.0
+    };
 
-    // Direct consecutive IOI support prevents 2x/3x/4x sub-harmonics from
-    // outranking the fundamental during primary candidate selection.
+    // Direct consecutive IOI support (strength-weighted) prevents 2x/3x/4x
+    // sub-harmonics from outranking the fundamental during primary selection.
     let mut ioi_support = 0.0_f64;
+    let mut ioi_weight_sum = 0.0_f64;
     let pairs = onsets.len().saturating_sub(1);
     if pairs > 0 {
         for i in 0..pairs {
-            let dt = onsets[i + 1].at - onsets[i].at;
+            let a = onsets[i];
+            let b = onsets[i + 1];
+            let pair_w = (f64::from(a.strength) * f64::from(b.strength))
+                .sqrt()
+                .max(0.05);
+            ioi_weight_sum += pair_w;
+
+            let dt = b.at - a.at;
             let ratio = dt / period;
             let mult = ratio.round();
             if mult >= 1.0 && (ratio - mult).abs() <= tol * mult.min(2.0) {
@@ -377,17 +425,43 @@ fn score_at_bpm(onsets: &VecDeque<Onset>, bpm: f64) -> CandidateEval {
                     3 | 4 => 0.3,
                     _ => 0.1,
                 };
-                ioi_support += mult_weight;
+                ioi_support += pair_w * mult_weight;
             }
         }
-        ioi_support /= pairs as f64;
+        if ioi_weight_sum > 0.0 {
+            ioi_support /= ioi_weight_sum;
+        }
     }
 
     let rank_score = grid_score * (0.7 + 0.3 * ioi_support);
     CandidateEval {
         bpm,
+        phase: phi,
         grid_score,
         rank_score,
+    }
+}
+
+/// Mean onset strength among all onsets in `onsets` explained by `(bpm, phase)`.
+fn mean_explained_strength(onsets: &VecDeque<Onset>, bpm: f64, phase: Seconds) -> f64 {
+    let period = 60.0 / bpm;
+    let tol = phase_tolerance_cycles(period);
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+
+    for o in onsets {
+        let cyc = ((o.at - phase) / period).rem_euclid(1.0);
+        let dist = cyc.min(1.0 - cyc);
+        if dist <= tol {
+            sum += f64::from(o.strength).max(0.05);
+            count += 1;
+        }
+    }
+
+    if count > 0 {
+        sum / (count as f64)
+    } else {
+        0.0
     }
 }
 
@@ -436,6 +510,8 @@ mod tests {
 
     #[test]
     fn folds_60_bpm_kicks_into_heartland_with_octave_flag() {
+        // Uniform-strength kicks with no weaker offbeats: mean strength ties,
+        // so the heartland tie-break folds 60 -> 120 with octave_corrected = true.
         let mut tracker = OnsetTempoTracker::new();
         for i in 0..12 {
             tracker.push(&frame_with_onset(0.5 + i as f64 * 1.0, 0, 0.9));
@@ -443,6 +519,28 @@ mod tests {
         let est = tracker.estimate().expect("expected confident estimate");
         assert!((est.bpm - 120.0).abs() < 0.5, "got {}", est.bpm);
         assert!(est.octave_corrected);
+    }
+
+    #[test]
+    fn slow_drums_with_weaker_offbeats_stay_at_true_slow_bpm() {
+        for &bpm in &[50.0_f64, 60.0_f64] {
+            let beat = 60.0 / bpm;
+            let mut tracker = OnsetTempoTracker::new();
+            for i in 0..12 {
+                let t = 0.5 + i as f64 * beat;
+                // Strong kick on the beat, weaker hat on the offbeat.
+                tracker.push(&frame_with_onset(t, 0, 0.80));
+                tracker.push(&frame_with_onset(t + beat * 0.5, 2, 0.35));
+            }
+            let est = tracker.estimate().expect("expected confident estimate");
+            assert!(
+                (est.bpm - bpm).abs() < 0.5,
+                "expected {bpm} BPM, got {:.2} (octave_corrected={})",
+                est.bpm,
+                est.octave_corrected
+            );
+            assert!(!est.octave_corrected);
+        }
     }
 
     #[test]

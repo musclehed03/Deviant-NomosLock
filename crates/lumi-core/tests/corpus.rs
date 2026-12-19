@@ -2,8 +2,9 @@
 //!
 //! Reads `corpus/manifest.json` from the workspace root and runs every
 //! available WAV through the 1024-sample block pipeline:
-//! - Files with a numeric `expected_bpm`: estimate must be within ±2 BPM of
-//!   expected (or within ±2 BPM of an exact half/double with `octave_corrected`).
+//! - Files with a numeric `expected_bpm` (including `drums_050` and `drums_060`):
+//!   estimate must be within ±2 BPM of expected (no false octave fold).
+//! - `drift_120_126.wav`: estimate must land in 120..=127 BPM.
 //! - `nobeat_noise.wav`: estimate must be `None`.
 //! - If `corpus/` or any WAV is missing, skip gracefully.
 
@@ -232,14 +233,10 @@ fn corpus_tempo_matches_manifest() {
                         entry.file, expected
                     )
                 });
-                let direct_ok = (got.bpm - expected).abs() <= BPM_TOLERANCE;
-                let octave_ok = got.octave_corrected
-                    && ((got.bpm - expected * 2.0).abs() <= BPM_TOLERANCE
-                        || (got.bpm - expected * 0.5).abs() <= BPM_TOLERANCE);
                 assert!(
-                    direct_ok || octave_ok,
-                    "{}: expected {:.1} BPM (±{:.1}, or half/double with octave_corrected), \
-                     got {:.2} BPM (conf={:.2}, octave_corrected={})",
+                    (got.bpm - expected).abs() <= BPM_TOLERANCE,
+                    "{}: expected {:.1} BPM (±{:.1}), got {:.2} BPM \
+                     (conf={:.2}, octave_corrected={})",
                     entry.file,
                     expected,
                     BPM_TOLERANCE,
@@ -257,9 +254,23 @@ fn corpus_tempo_matches_manifest() {
                     est
                 );
             }
-            ExpectedBpm::Null | ExpectedBpm::Other => {
-                // Special cases (e.g. linear drift) are not asserted against a single fixed BPM here.
+            ExpectedBpm::Other if entry.file == "drift_120_126.wav" => {
+                tested += 1;
+                let got = est.unwrap_or_else(|| {
+                    panic!(
+                        "{}: expected drift tempo in 120..=127 BPM, got None",
+                        entry.file
+                    )
+                });
+                assert!(
+                    (120.0..=127.0).contains(&got.bpm),
+                    "{}: expected 120..=127 BPM, got {:.2} BPM (conf={:.2})",
+                    entry.file,
+                    got.bpm,
+                    got.confidence.score()
+                );
             }
+            ExpectedBpm::Null | ExpectedBpm::Other => {}
         }
     }
 
