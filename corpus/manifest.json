@@ -119,7 +119,8 @@
       "kind": "gong",
       "expected_bpm": 75.0,
       "meter": 4,
-      "first_downbeat_seconds": 0.5
+      "first_downbeat_seconds": 0.5,
+      "notes": "Gong strikes every beat at 75, alternating full / -12 dB, ~7 s inharmonic decay tails. Missing the soft strikes reads 37.5 or nothing."
     },
     {
       "file": "handpan_100.wav",
@@ -154,7 +155,8 @@
       "kind": "shakerbongo",
       "expected_bpm": 128.0,
       "meter": 4,
-      "first_downbeat_seconds": 0.5
+      "first_downbeat_seconds": 0.5,
+      "notes": "Shaker 16ths with weaker alternate strokes + bongo pattern; NO kick/snare. Known failure mode: half-density read."
     },
     {
       "file": "theremin_probe.wav",
@@ -170,7 +172,23 @@
       "expected_bpm": null,
       "meter": 4,
       "first_downbeat_seconds": 0.5,
-      "notes": "Throat-singing drone: melody is a boosted overtone partial stepping at 90 BPM phrase rate over a static 98 Hz fundamental. No beats exist. CORRECT result is NO confident tempo."
+      "notes": "Sygyt throat singing (Bergevin 2020 params): f0 150 Hz constant, focused overtone H8-H13 stepping every 900 ms (~67/min NOTE rate). CORRECT: no confident tempo \u2014 a confident ~67 BPM is the documented trap."
+    },
+    {
+      "file": "didge_formant_100.wav",
+      "kind": "didge",
+      "expected_bpm": 100.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Didgeridoo with rhythm in the 1-3 kHz formant band only (Wolfe & Smith 2024): constant-energy 65 Hz drone, tongue-pulse formants on the beats. Broadband energy hears nothing."
+    },
+    {
+      "file": "didge_pure.wav",
+      "kind": "didge",
+      "expected_bpm": null,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Unarticulated 65 Hz drone. No rhythm exists. CORRECT result is NO confident tempo."
     },
     {
       "file": "didge_108.wav",

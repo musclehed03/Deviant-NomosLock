@@ -69,6 +69,10 @@ def render(events, duration=DURATION):
     clips["stab"] = [stab(i / SR) for i in range(int(SR * 0.18))]
     clips["chop"] = [chop(i / SR) for i in range(int(SR * 0.09))]
     clips["gong"] = [gong(i / SR) for i in range(int(SR * 7.0))]
+    clips["gong_soft"] = [g * 0.25 for g in clips["gong"]]  # -12 dB strike
+    shaker_soft_rng = random.Random(29)
+    clips["shaker_soft"] = [shaker(i / SR, shaker_soft_rng) * 0.55
+                            for i in range(int(SR * 0.07))]
     clips["pan_bass"] = [handpan(i / SR, 146.83) for i in range(int(SR * 2.5))]
     clips["pan_mel"] = [handpan(i / SR, 293.66) for i in range(int(SR * 2.5))]
     clips["sitar"] = ks_pluck(196.0, 0.8, bright=0.5, damp=0.998, seed=11)
@@ -326,30 +330,76 @@ def didge(bpm=108.0):
     return buf
 
 
-def khoomei_probe(bpm=90.0):
-    """Mongolian throat singing (khoomei) probe: an unbroken ~98 Hz
-    vocal drone whose MELODY is a single boosted overtone partial
-    stepping between harmonics at phrase rate. No percussion, no
-    amplitude beats. Overtone transitions are not a beat grid:
-    CORRECT result is NO confident tempo."""
-    beat = 60.0 / bpm
+def khoomei_probe():
+    """Mongolian throat singing (sygyt) probe, parameters from Bergevin
+    et al. 2020 (eLife 9:e50476) via the 2026-12-19 research report:
+    f0 ~150 Hz held constant; the melody is ONE focused overtone
+    (harmonics 8-13, neighbours 15-65 dB down) stepping every ~900 ms.
+    That step rate is ~67/min — inside tempo range, but it is a NOTE
+    rate, not a beat. CORRECT result: transition events at most;
+    NO confident tempo (and specifically not a confident ~67 BPM)."""
     n = int(SR * DURATION)
     buf = [0.0] * n
-    steps = [8, 10, 12, 13, 12, 10, 9, 8]  # harmonic numbers of the melody
-    f0 = 98.0
+    steps = [8, 9, 10, 12, 13, 12, 10, 9]
+    f0 = 150.0
     for i in range(n):
         tt = i / SR
         if tt < LEAD_IN:
             continue
-        mel = steps[int((tt - LEAD_IN) / beat) % len(steps)]
+        mel = steps[int((tt - LEAD_IN) / 0.9) % len(steps)]
         v = 0.0
         for h in range(1, 17):
             gain = 0.5 / h
             if h == mel:
-                gain = 0.9  # the boosted overtone IS the melody
+                gain = 0.95  # focused overtone: the melody
+            elif abs(h - mel) == 1:
+                gain *= 0.1  # neighbours 15-35 dB down (Bergevin)
             v += math.sin(2 * math.pi * f0 * h * tt) * gain
         buf[i] = v * 0.35
     return buf
+
+
+def didge_formant(bpm=100.0):
+    """Didgeridoo where the rhythm lives in TIMBRE, not amplitude
+    (Wolfe & Smith 2024, via the research report): constant-energy
+    65 Hz drone; tongue articulations pulse a ~1.8 kHz formant band
+    on the beats. Broadband energy sees nothing; band-limited flux
+    in 1-3 kHz should recover the pulse rate. Expected: 100 via the
+    formant band; broadband-only detectors abstain or fail."""
+    beat = 60.0 / bpm
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    pulses = []
+    t = LEAD_IN
+    while t < DURATION - 1.0:
+        for b in range(4):
+            pulses.append(t + b * beat)
+        t += 4 * beat
+    for i in range(n):
+        tt = i / SR
+        formant = 0.0
+        for pt in pulses:
+            dt = tt - pt
+            if 0 <= dt < 0.3:
+                formant += math.exp(-dt * 14)
+        v = (math.sin(2 * math.pi * 65 * tt) * 0.7
+             + math.sin(2 * math.pi * 130 * tt) * 0.3
+             + math.sin(2 * math.pi * 1800 * tt) * 0.28 * formant
+             + math.sin(2 * math.pi * 2400 * tt) * 0.14 * formant)
+        buf[i] = v * 0.55
+    return buf
+
+
+def didge_pure():
+    """Unarticulated didgeridoo drone, 65 Hz, constant. No rhythm
+    exists. CORRECT result: NO confident tempo (research row 11)."""
+    n = int(SR * DURATION)
+    return [
+        (math.sin(2 * math.pi * 65 * (i / SR)) * 0.7
+         + math.sin(2 * math.pi * 130 * (i / SR)) * 0.3
+         + math.sin(2 * math.pi * 195.5 * (i / SR)) * 0.18) * 0.55
+        for i in range(n)
+    ]
 
 
 def degrade_reverb(samples, bpm=120.0):
@@ -449,8 +499,11 @@ def main():
         return ev
 
     def gong_bar(ev, t, beat):
+        # Alternating full / -12 dB strikes (research row 1): a detector
+        # that misses the soft strikes inside the loud tails reads
+        # HALF tempo (37.5) or nothing. Correct read stays 75.
         for b in range(4):
-            ev.append((t + b * beat, "gong"))
+            ev.append((t + b * beat, "gong" if b % 2 == 0 else "gong_soft"))
 
     def pan_bar(ev, t, beat):
         ev.append((t, "pan_bass"))
@@ -476,8 +529,10 @@ def main():
             ev.append((t + b * beat, "harp_lo"))
 
     def shaker_bar(ev, t, beat):
+        # Alternate strokes weaker (forward/back asymmetry, research
+        # row 6): the known failure is a half-density (8th-note) read.
         for s in range(16):
-            ev.append((t + s * beat / 4, "shaker"))
+            ev.append((t + s * beat / 4, "shaker" if s % 2 == 0 else "shaker_soft"))
         ev.append((t, "bongo_lo"))
         ev.append((t + 2 * beat, "bongo_lo"))
         ev.append((t + 3.5 * beat, "bongo_lo"))
@@ -511,10 +566,17 @@ def main():
         ("theremin_probe.wav", theremin_probe(96.0), None,
          "Legato theremin melody, phrasing at 96 BPM, no percussive grid. "
          "CORRECT result is NO confident tempo; do not invent a grid."),
-        ("khoomei_probe.wav", khoomei_probe(90.0), None,
-         "Throat-singing drone: melody is a boosted overtone partial "
-         "stepping at 90 BPM phrase rate over a static 98 Hz fundamental. "
-         "No beats exist. CORRECT result is NO confident tempo."),
+        ("khoomei_probe.wav", khoomei_probe(), None,
+         "Sygyt throat singing (Bergevin 2020 params): f0 150 Hz constant, "
+         "focused overtone H8-H13 stepping every 900 ms (~67/min NOTE rate). "
+         "CORRECT: no confident tempo — a confident ~67 BPM is the documented trap."),
+        ("didge_formant_100.wav", didge_formant(100.0), 100.0,
+         "Didgeridoo with rhythm in the 1-3 kHz formant band only "
+         "(Wolfe & Smith 2024): constant-energy 65 Hz drone, tongue-pulse "
+         "formants on the beats. Broadband energy hears nothing."),
+        ("didge_pure.wav", didge_pure(), None,
+         "Unarticulated 65 Hz drone. No rhythm exists. "
+         "CORRECT result is NO confident tempo."),
         ("didge_108.wav", didge(108.0), 108.0,
          "Didgeridoo drone (circular breathing): rhythm exists only as "
          "amplitude pulses on the beats (+ weak syncopation). Expected 108."),
