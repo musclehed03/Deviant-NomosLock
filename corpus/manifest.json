@@ -3,6 +3,13 @@
   "lead_in_seconds": 0.5,
   "files": [
     {
+      "file": "drums_050.wav",
+      "kind": "drums",
+      "expected_bpm": 50.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
       "file": "drums_060.wav",
       "kind": "drums",
       "expected_bpm": 60.0,

@@ -155,7 +155,7 @@ def main():
     manifest = {"sample_rate": SR, "lead_in_seconds": LEAD_IN, "files": []}
 
     specs = []
-    for bpm in (60, 70, 85, 100, 120, 122, 128, 140, 160, 174):
+    for bpm in (50, 60, 70, 85, 100, 120, 122, 128, 140, 160, 174):
         specs.append((f"drums_{bpm:03d}.wav", drums(bpm), float(bpm), 4))
     specs.append(("waltz_090_3-4.wav", drums(90, meter=3), 90.0, 3))
     specs.append(("click_120.wav", clicks(120), 120.0, 4))
