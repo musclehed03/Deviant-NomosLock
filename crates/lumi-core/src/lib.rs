@@ -1,0 +1,33 @@
+//! Lumi-Core Engine — the shared beat and audio-intelligence core.
+//!
+//! One Rust core that every Dollhouse Deviants host binds to:
+//! Le'DeviantScope, Lumi-Dancer, Flow (desktop + Android).
+//!
+//! The engine is a *brain*: it reads audio and decides. Audio execution
+//! (EQ/gain application, crossfade execution, upscaling, bit-perfect
+//! output) belongs to the Deviant Multimedia Engine. See
+//! `docs/ARCHITECTURE.md` in the repository for the locked v1 decisions.
+//!
+//! Design rules baked in from the start:
+//! - Confidence gating: no confident tempo or key -> report none, never
+//!   force a wrong grid on a performer.
+//! - Meter is a setting (default 4 beats per bar), never hard-coded.
+//! - Hosts must work fully without the engine; manual tempo is the
+//!   permanent fallback.
+//! - Std-only, bounded queues, no work that can stall a render path.
+
+pub mod analyzer;
+pub mod clock;
+pub mod cue;
+pub mod dj;
+pub mod input;
+pub mod key;
+pub mod latency;
+pub mod modulation;
+pub mod spectrum;
+pub mod tempo;
+pub mod types;
+
+pub use clock::{MusicalPosition, SongClock};
+pub use tempo::TempoEstimate;
+pub use types::{Confidence, Meter, Seconds};
