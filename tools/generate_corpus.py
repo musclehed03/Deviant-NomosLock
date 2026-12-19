@@ -83,6 +83,19 @@ def render(events, duration=DURATION):
     clips["shaker"] = [shaker(i / SR, shaker_rng) for i in range(int(SR * 0.07))]
     clips["bongo_lo"] = [bongo(i / SR, 118) for i in range(int(SR * 0.16))]
     clips["bongo_hi"] = [bongo(i / SR, 172) for i in range(int(SR * 0.16))]
+    clips["talking"] = [talking(i / SR) for i in range(int(SR * 0.32))]
+    clips["bkick"] = [bkick(i / SR) for i in range(int(SR * 0.16))]
+    bsnare_rng = random.Random(41)
+    clips["bsnare"] = [bsnare(i / SR, bsnare_rng) for i in range(int(SR * 0.12))]
+    clips["mbox_hi"] = [mbox(i / SR, 2637.0) for i in range(int(SR * 2.0))]
+    clips["mbox_lo"] = [mbox(i / SR, 1318.5) for i in range(int(SR * 2.0))]
+    clips["click"] = [click(i / SR, 1900.0) for i in range(int(SR * 0.07))]
+    clips["kclick"] = [click(i / SR, 2400.0) for i in range(int(SR * 0.07))]
+    scrape_rng = random.Random(43)
+    clips["scrape"] = [scrape(i / SR, scrape_rng) for i in range(int(SR * 0.45))]
+    clips["kalimba"] = ks_pluck(392.0, 0.9, bright=0.45, damp=0.9955, seed=47)
+    clips["kalimba_lo"] = ks_pluck(196.0, 0.9, bright=0.45, damp=0.9955, seed=53)
+    clips["oud"] = ks_pluck(220.0, 0.4, bright=0.6, damp=0.990, seed=59)
     for start, kind in events:
         clip = clips[kind]
         off = int(start * SR)
@@ -402,6 +415,197 @@ def didge_pure():
     ]
 
 
+def talking(t):
+    # Talking drum: membrane hit whose pitch bends under rope squeeze —
+    # onset carries a gliding fundamental (150 -> 260 -> 170 Hz).
+    dur = 0.32
+    if t < 0 or t >= dur:
+        return 0.0
+    bend = 150 + 110 * math.sin(math.pi * min(1.0, t / dur)) ** 2
+    phase = 2 * math.pi * bend * t
+    return math.sin(phase) * math.exp(-t * 9) * 0.8
+
+
+def bkick(t):
+    # Beatbox "kick": lip thump — lower, softer than a drum kick.
+    dur = 0.16
+    if t < 0 or t >= dur:
+        return 0.0
+    phase = 2 * math.pi * (105 * t + (45 - 105) * (t * t) / (2 * dur))
+    return math.sin(phase) * math.exp(-t * 20) * 0.85
+
+
+def bsnare(t, rng):
+    dur = 0.12
+    if t < 0 or t >= dur:
+        return 0.0
+    noise = rng.uniform(-1, 1) * math.exp(-t * 38)
+    tone = math.sin(2 * math.pi * 420 * t) * math.exp(-t * 30) * 0.3
+    return (noise * 0.55 + tone) * 0.8
+
+
+def mbox(t, freq):
+    # Music box tine: very high partials, glassy 2 s decay, tiny body.
+    if t < 0 or t >= 2.0:
+        return 0.0
+    return (math.sin(2 * math.pi * freq * t) * 0.55 * math.exp(-t * 2.2)
+            + math.sin(2 * math.pi * freq * 2.76 * t) * 0.2 * math.exp(-t * 3.5)) * 0.7
+
+
+def click(t, freq=1900.0):
+    # Marble / bones / kashaka click: ~4 ms transient + short ping.
+    if t < 0 or t >= 0.07:
+        return 0.0
+    burst = math.exp(-t * 700) * 0.7
+    ping = math.sin(2 * math.pi * freq * t) * math.exp(-t * 60) * 0.5
+    return burst + ping
+
+
+def scrape(t, rng):
+    # Guiro scrape: 0.45 s raspy noise, amplitude pulsing at ridge rate.
+    dur = 0.45
+    if t < 0 or t >= dur:
+        return 0.0
+    n = rng.uniform(-1, 1)
+    am = 0.55 + 0.45 * math.sin(2 * math.pi * 27 * t)
+    env = math.sin(math.pi * t / dur) ** 0.7
+    return n * am * env * 0.5
+
+
+def hurdygurdy(bpm=112.0):
+    """Hurdy-gurdy: wheel-bowed drone + melody, with the trompette
+    buzzing-bridge rhythm — buzz accents (25 Hz AM noise on the drone)
+    mark the beats. Rhythm lives in the buzz. Expected: bpm."""
+    beat = 60.0 / bpm
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    mel = [220.0, 220.0, 261.63, 293.66, 329.63, 293.66, 261.63, 220.0]
+    rng = random.Random(31)
+    buzz = []
+    t = LEAD_IN
+    while t < DURATION - 1.0:
+        for b in range(4):
+            buzz.append(t + b * beat)
+        t += 4 * beat
+    for i in range(n):
+        tt = i / SR
+        if tt < LEAD_IN:
+            continue
+        step = int((tt - LEAD_IN) / (beat / 2)) % len(mel)
+        f = mel[step]
+        v = (math.sin(2 * math.pi * 73.4 * tt) * 0.5
+             + math.sin(2 * math.pi * 146.8 * tt) * 0.3
+             + math.sin(2 * math.pi * f * tt) * 0.32
+             + math.sin(2 * math.pi * f * 2 * tt) * 0.12)
+        bz = 0.0
+        for bt in buzz:
+            dt = tt - bt
+            if 0 <= dt < 0.3:
+                bz = math.exp(-dt * 10) * (0.5 + 0.5 * math.sin(2 * math.pi * 25 * tt))
+        v += rng.uniform(-1, 1) * bz * 0.30
+        buf[i] = v * 0.6
+    return buf
+
+
+def leslie_probe(bpm=90.0):
+    """Hammond + Leslie probe: organ chords under a ~6.5 Hz Leslie
+    tremolo (390 pulses/min — above tempo range, but its half, 195,
+    is inside it). Chords change softly once per bar. CORRECT: no
+    confident tempo, or the bar-rate 90 from chord changes; a lock
+    near 195 (the tremolo's half-rate) is the named failure."""
+    beat = 60.0 / bpm
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    chords = [[220.0, 261.63, 329.63], [174.61, 220.0, 261.63],
+              [196.0, 246.94, 293.66], [164.81, 196.0, 261.63]]
+    bar = 4 * beat
+    for i in range(n):
+        tt = i / SR
+        if tt < LEAD_IN:
+            continue
+        ci = int((tt - LEAD_IN) / bar) % len(chords)
+        trem = 1.0 + 0.35 * math.sin(2 * math.pi * 6.5 * tt)
+        v = 0.0
+        for f in chords[ci]:
+            v += math.sin(2 * math.pi * f * tt) * 0.3
+            v += math.sin(2 * math.pi * f * 2 * tt) * 0.1
+        buf[i] = v * trem * 0.5
+    return buf
+
+
+def jawharp(bpm=88.0):
+    """Jaw harp: lamella plucked on every beat (real transient) over a
+    ~65 Hz formant-filtered drone whose mouth-formant melody moves
+    between plucks. Expected: bpm from the plucks."""
+    beat = 60.0 / bpm
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    plucks = []
+    t = LEAD_IN
+    while t < DURATION - 1.0:
+        plucks.append(t)
+        t += beat
+    steps = [6, 8, 10, 9, 8, 6]
+    for i in range(n):
+        tt = i / SR
+        if tt < LEAD_IN:
+            continue
+        mel = steps[int((tt - LEAD_IN) / beat) % len(steps)]
+        v = 0.0
+        for h in range(1, 15):
+            g = 0.4 / h
+            if h == mel:
+                g = 0.7
+            v += math.sin(2 * math.pi * 65 * h * tt) * g
+        for pt in plucks:
+            dt = tt - pt
+            if 0 <= dt < 0.05:
+                v += math.exp(-dt * 120) * 0.6
+        buf[i] = v * 0.5
+    return buf
+
+
+def xaphoon_probe(bpm=92.0):
+    """Xaphoon (pocket sax): breathy single-reed wind. Tongued note
+    steps at phrase rate give SOFT onsets, no percussion, no beat
+    accent pattern. CORRECT result: NO confident tempo."""
+    beat = 60.0 / bpm
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    rng = random.Random(61)
+    notes = [293.66, 329.63, 392.0, 440.0, 392.0, 329.63, 293.66, 246.94]
+    for i in range(n):
+        tt = i / SR
+        if tt < LEAD_IN:
+            continue
+        idx = int((tt - LEAD_IN) / beat)
+        f = notes[idx % len(notes)]
+        pos = (tt - LEAD_IN) - idx * beat
+        env = min(1.0, pos / 0.06) * 0.55  # tongued attack, ~60 ms
+        v = (math.sin(2 * math.pi * f * tt) * 0.5
+             + math.sin(2 * math.pi * f * 2 * tt) * 0.28
+             + math.sin(2 * math.pi * f * 3 * tt) * 0.14)
+        buf[i] = (v + rng.uniform(-0.03, 0.03)) * env
+    return buf
+
+
+def rainstick_probe():
+    """Rain stick: a continuous cascade of tiny seed impacts with slow
+    swells — texture, not rhythm. No periodic structure exists.
+    CORRECT result: NO confident tempo."""
+    rng = random.Random(37)
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    lp = 0.0
+    for i in range(n):
+        tt = i / SR
+        swell = 0.4 + 0.3 * math.sin(2 * math.pi * 0.07 * tt)
+        grain = rng.uniform(-1, 1) if rng.random() < 0.35 else 0.0
+        lp += 0.25 * (grain - lp)
+        buf[i] = lp * swell * 0.8
+    return buf
+
+
 def degrade_reverb(samples, bpm=120.0):
     """Dotted-eighth tempo-synced echo (0.375 s at 120 BPM) + diffuse
     taps. The delay grid implies 160 BPM relationships — the classic
@@ -539,6 +743,71 @@ def main():
         for b in range(4):
             ev.append((t + b * beat + beat / 2, "bongo_hi"))
 
+    def musicbox_bar(ev, t, beat):
+        for e in range(8):
+            ev.append((t + e * beat / 2, "mbox_hi"))
+        for b in range(4):
+            ev.append((t + b * beat, "mbox_lo"))
+
+    def kalimba_bar(ev, t, beat):
+        ev.append((t, "kalimba_lo"))
+        ev.append((t + beat, "kalimba"))
+        ev.append((t + 1.5 * beat, "kalimba"))
+        ev.append((t + 2 * beat, "kalimba_lo"))
+        ev.append((t + 3 * beat, "kalimba"))
+        ev.append((t + 3.5 * beat, "kalimba"))
+
+    def talking_bar(ev, t, beat):
+        for b in range(4):
+            ev.append((t + b * beat, "talking"))
+        ev.append((t + 2.5 * beat, "talking"))
+
+    def beatbox_bar(ev, t, beat):
+        for b in range(4):
+            ev.append((t + b * beat, "bkick"))
+            ev.append((t + b * beat + beat / 2, "hat"))
+            if b in (1, 3):
+                ev.append((t + b * beat, "bsnare"))
+
+    def oud_bar(ev, t, beat):
+        for s in range(16):
+            ev.append((t + s * beat / 4, "oud"))
+        for b in range(4):
+            ev.append((t + b * beat, "harp_lo"))
+
+    def guzheng_bar(ev, t, beat):
+        for k in range(9):
+            ev.append((t + k * 0.035, "harp"))
+        ev.append((t, "harp_lo"))
+        ev.append((t + 2 * beat, "harp_lo"))
+
+    def marble_bar(ev, t, beat):
+        for e in range(8):
+            ev.append((t + e * beat / 2, "click"))
+        ev.append((t + 3.5 * beat, "click"))
+
+    def kashaka_bar(ev, t, beat):
+        for b in range(4):
+            ev.append((t + b * beat, "kclick"))
+        for e in range(8):
+            ev.append((t + e * beat / 2, "shaker" if e % 2 == 0 else "shaker_soft"))
+        ev.append((t + 3.5 * beat, "kclick"))
+
+    def guiro_bar(ev, t, beat):
+        ev.append((t, "scrape"))
+        ev.append((t + 2 * beat, "scrape"))
+        ev.append((t + beat, "bongo_hi"))
+        ev.append((t + 3 * beat, "bongo_hi"))
+
+    specs.append(("musicbox_096.wav", pat(96, musicbox_bar), 96.0, 4))
+    specs.append(("kalimba_104.wav", pat(104, kalimba_bar), 104.0, 4))
+    specs.append(("talkingdrum_118.wav", pat(118, talking_bar), 118.0, 4))
+    specs.append(("beatbox_100.wav", pat(100, beatbox_bar), 100.0, 4))
+    specs.append(("oud_124.wav", pat(124, oud_bar), 124.0, 4))
+    specs.append(("guzheng_080.wav", pat(80, guzheng_bar), 80.0, 4))
+    specs.append(("marbleclicks_120.wav", pat(120, marble_bar), 120.0, 4))
+    specs.append(("kashaka_120.wav", pat(120, kashaka_bar), 120.0, 4))
+    specs.append(("guiro_116.wav", pat(116, guiro_bar), 116.0, 4))
     specs.append(("gong_075.wav", pat(75, gong_bar), 75.0, 4))
     specs.append(("handpan_100.wav", pat(100, pan_bar), 100.0, 4))
     specs.append(("sitar_112.wav", pat(112, sitar_bar), 112.0, 4))
@@ -570,6 +839,23 @@ def main():
          "Sygyt throat singing (Bergevin 2020 params): f0 150 Hz constant, "
          "focused overtone H8-H13 stepping every 900 ms (~67/min NOTE rate). "
          "CORRECT: no confident tempo — a confident ~67 BPM is the documented trap."),
+        ("hurdygurdy_112.wav", hurdygurdy(112.0), 112.0,
+         "Hurdy-gurdy: wheel drone + melody; rhythm marked by trompette "
+         "buzzing-bridge accents (25 Hz AM noise bursts) on the beats."),
+        ("leslie_probe.wav", leslie_probe(90.0), None,
+         "Hammond chords + 6.5 Hz Leslie tremolo, soft chord change per "
+         "bar at 90 BPM. CORRECT: no confident tempo (90 via chord "
+         "changes acceptable); ~195 = tremolo half-rate = named failure."),
+        ("jawharp_088.wav", jawharp(88.0), 88.0,
+         "Jaw harp: lamella pluck transient on every beat over a 65 Hz "
+         "formant-melody drone. Expected 88 from the plucks."),
+        ("xaphoon_probe.wav", xaphoon_probe(92.0), None,
+         "Xaphoon (single-reed wind): tongued melody notes at 92 BPM "
+         "phrase rate, soft attacks, no percussion or beat accents. "
+         "CORRECT result is NO confident tempo."),
+        ("rainstick_probe.wav", rainstick_probe(), None,
+         "Rain stick: continuous seed-cascade texture, slow swells, no "
+         "periodic structure. CORRECT result is NO confident tempo."),
         ("didge_formant_100.wav", didge_formant(100.0), 100.0,
          "Didgeridoo with rhythm in the 1-3 kHz formant band only "
          "(Wolfe & Smith 2024): constant-energy 65 Hz drone, tongue-pulse "

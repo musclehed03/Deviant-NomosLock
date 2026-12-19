@@ -44,7 +44,7 @@ fn read_wav_pcm16(path: &Path) -> Result<(u32, u16, Vec<f32>), String> {
     }
     let raw = data.ok_or("no data chunk")?;
     let mut samples = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
+    for pair in raw.as_chunks::<2>().0 {
         samples.push(f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0);
     }
     Ok((sr.ok_or("no fmt")?, ch.ok_or("no channels")?, samples))

@@ -115,12 +115,74 @@
       "first_downbeat_seconds": 0.5
     },
     {
+      "file": "musicbox_096.wav",
+      "kind": "musicbox",
+      "expected_bpm": 96.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "kalimba_104.wav",
+      "kind": "kalimba",
+      "expected_bpm": 104.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "talkingdrum_118.wav",
+      "kind": "talkingdrum",
+      "expected_bpm": 118.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "beatbox_100.wav",
+      "kind": "beatbox",
+      "expected_bpm": 100.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "oud_124.wav",
+      "kind": "oud",
+      "expected_bpm": 124.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "guzheng_080.wav",
+      "kind": "guzheng",
+      "expected_bpm": 80.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "marbleclicks_120.wav",
+      "kind": "marbleclicks",
+      "expected_bpm": 120.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "kashaka_120.wav",
+      "kind": "kashaka",
+      "expected_bpm": 120.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
+      "file": "guiro_116.wav",
+      "kind": "guiro",
+      "expected_bpm": 116.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
       "file": "gong_075.wav",
       "kind": "gong",
       "expected_bpm": 75.0,
       "meter": 4,
-      "first_downbeat_seconds": 0.5,
-      "notes": "Gong strikes every beat at 75, alternating full / -12 dB, ~7 s inharmonic decay tails. Missing the soft strikes reads 37.5 or nothing."
+      "first_downbeat_seconds": 0.5
     },
     {
       "file": "handpan_100.wav",
@@ -155,8 +217,7 @@
       "kind": "shakerbongo",
       "expected_bpm": 128.0,
       "meter": 4,
-      "first_downbeat_seconds": 0.5,
-      "notes": "Shaker 16ths with weaker alternate strokes + bongo pattern; NO kick/snare. Known failure mode: half-density read."
+      "first_downbeat_seconds": 0.5
     },
     {
       "file": "theremin_probe.wav",
@@ -173,6 +234,46 @@
       "meter": 4,
       "first_downbeat_seconds": 0.5,
       "notes": "Sygyt throat singing (Bergevin 2020 params): f0 150 Hz constant, focused overtone H8-H13 stepping every 900 ms (~67/min NOTE rate). CORRECT: no confident tempo \u2014 a confident ~67 BPM is the documented trap."
+    },
+    {
+      "file": "hurdygurdy_112.wav",
+      "kind": "hurdygurdy",
+      "expected_bpm": 112.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Hurdy-gurdy: wheel drone + melody; rhythm marked by trompette buzzing-bridge accents (25 Hz AM noise bursts) on the beats."
+    },
+    {
+      "file": "leslie_probe.wav",
+      "kind": "leslie",
+      "expected_bpm": null,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Hammond chords + 6.5 Hz Leslie tremolo, soft chord change per bar at 90 BPM. CORRECT: no confident tempo (90 via chord changes acceptable); ~195 = tremolo half-rate = named failure."
+    },
+    {
+      "file": "jawharp_088.wav",
+      "kind": "jawharp",
+      "expected_bpm": 88.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Jaw harp: lamella pluck transient on every beat over a 65 Hz formant-melody drone. Expected 88 from the plucks."
+    },
+    {
+      "file": "xaphoon_probe.wav",
+      "kind": "xaphoon",
+      "expected_bpm": null,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Xaphoon (single-reed wind): tongued melody notes at 92 BPM phrase rate, soft attacks, no percussion or beat accents. CORRECT result is NO confident tempo."
+    },
+    {
+      "file": "rainstick_probe.wav",
+      "kind": "rainstick",
+      "expected_bpm": null,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Rain stick: continuous seed-cascade texture, slow swells, no periodic structure. CORRECT result is NO confident tempo."
     },
     {
       "file": "didge_formant_100.wav",
