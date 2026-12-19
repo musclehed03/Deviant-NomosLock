@@ -178,6 +178,13 @@
       "first_downbeat_seconds": 0.5
     },
     {
+      "file": "mbira_116.wav",
+      "kind": "mbira",
+      "expected_bpm": 116.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5
+    },
+    {
       "file": "gong_075.wav",
       "kind": "gong",
       "expected_bpm": 75.0,
@@ -258,6 +265,14 @@
       "meter": 4,
       "first_downbeat_seconds": 0.5,
       "notes": "Jaw harp: lamella pluck transient on every beat over a 65 Hz formant-melody drone. Expected 88 from the plucks."
+    },
+    {
+      "file": "orchestra_100.wav",
+      "kind": "orchestra",
+      "expected_bpm": 100.0,
+      "meter": 4,
+      "first_downbeat_seconds": 0.5,
+      "notes": "Full orchestra, dozens of layers: legato string pads, brass stabs + timpani on beats 1/3, woodwind 8th melody, all at once. The infinite-layers coalescing case at scale."
     },
     {
       "file": "xaphoon_probe.wav",

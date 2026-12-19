@@ -589,6 +589,52 @@ def xaphoon_probe(bpm=92.0):
     return buf
 
 
+def orchestra(bpm=100.0):
+    """Full harmonic orchestra — Sonja's 'infinite layers' case at
+    scale: legato string pads (bar chords), brass stabs + timpani on
+    the beats, woodwind melody in 8ths, harp arpeggio underneath.
+    Dozens of simultaneous voices; the beat must still read once,
+    at bpm, from the accent structure."""
+    beat = 60.0 / bpm
+    n = int(SR * DURATION)
+    buf = [0.0] * n
+    roots = [110.0, 87.31, 98.0, 130.81]
+    mel = [440.0, 523.25, 587.33, 523.25, 440.0, 392.0, 440.0, 329.63]
+    bars = []
+    t = LEAD_IN
+    while t < DURATION - 4 * beat:
+        bars.append(t)
+        t += 4 * beat
+    for i in range(n):
+        tt = i / SR
+        if tt < LEAD_IN:
+            continue
+        bi = min(len(bars) - 1, int((tt - LEAD_IN) / (4 * beat)))
+        root = roots[bi % len(roots)]
+        pos = tt - bars[bi]
+        # Strings: slow-attack chord pad (root, fifth, octave, third).
+        pad_env = min(1.0, pos / 0.4) * 0.5
+        v = 0.0
+        for mult in (1.0, 1.5, 2.0, 2.5):
+            v += math.sin(2 * math.pi * root * mult * tt) * 0.16 * pad_env
+        # Woodwind melody in 8ths, soft tongued attacks.
+        mi = int(pos / (beat / 2)) % len(mel)
+        mp = pos - int(pos / (beat / 2)) * (beat / 2)
+        menv = min(1.0, mp / 0.04) * math.exp(-mp * 1.2)
+        v += math.sin(2 * math.pi * mel[mi] * tt) * 0.20 * menv
+        v += math.sin(2 * math.pi * mel[mi] * 2 * tt) * 0.07 * menv
+        # Brass stabs + timpani on beats 1 and 3.
+        for b in (0, 2):
+            dt = pos - b * beat
+            if 0 <= dt < 0.5:
+                v += math.sin(2 * math.pi * root * 2 * tt) * 0.30 * math.exp(-dt * 7)
+                v += math.sin(2 * math.pi * root * 3 * tt) * 0.18 * math.exp(-dt * 9)
+            if 0 <= dt < 0.7:
+                v += math.sin(2 * math.pi * (root * 0.75) * tt) * 0.35 * math.exp(-dt * 5)
+        buf[i] = v * 0.55
+    return buf
+
+
 def rainstick_probe():
     """Rain stick: a continuous cascade of tiny seed impacts with slow
     swells — texture, not rhythm. No periodic structure exists.
@@ -793,6 +839,14 @@ def main():
             ev.append((t + e * beat / 2, "shaker" if e % 2 == 0 else "shaker_soft"))
         ev.append((t + 3.5 * beat, "kclick"))
 
+    def mbira_bar(ev, t, beat):
+        # Interlocking two-voice mbira (kushaura/kutsinhira style):
+        # voice B answers voice A an 8th later, hosho shaker beneath.
+        for e in range(8):
+            ev.append((t + e * beat / 2, "kalimba"))
+            ev.append((t + e * beat / 2 + beat / 4, "kalimba_lo"))
+            ev.append((t + e * beat / 2, "shaker" if e % 2 == 0 else "shaker_soft"))
+
     def guiro_bar(ev, t, beat):
         ev.append((t, "scrape"))
         ev.append((t + 2 * beat, "scrape"))
@@ -808,6 +862,7 @@ def main():
     specs.append(("marbleclicks_120.wav", pat(120, marble_bar), 120.0, 4))
     specs.append(("kashaka_120.wav", pat(120, kashaka_bar), 120.0, 4))
     specs.append(("guiro_116.wav", pat(116, guiro_bar), 116.0, 4))
+    specs.append(("mbira_116.wav", pat(116, mbira_bar), 116.0, 4))
     specs.append(("gong_075.wav", pat(75, gong_bar), 75.0, 4))
     specs.append(("handpan_100.wav", pat(100, pan_bar), 100.0, 4))
     specs.append(("sitar_112.wav", pat(112, sitar_bar), 112.0, 4))
@@ -849,6 +904,10 @@ def main():
         ("jawharp_088.wav", jawharp(88.0), 88.0,
          "Jaw harp: lamella pluck transient on every beat over a 65 Hz "
          "formant-melody drone. Expected 88 from the plucks."),
+        ("orchestra_100.wav", orchestra(100.0), 100.0,
+         "Full orchestra, dozens of layers: legato string pads, brass "
+         "stabs + timpani on beats 1/3, woodwind 8th melody, all at "
+         "once. The infinite-layers coalescing case at scale."),
         ("xaphoon_probe.wav", xaphoon_probe(92.0), None,
          "Xaphoon (single-reed wind): tongued melody notes at 92 BPM "
          "phrase rate, soft attacks, no percussion or beat accents. "
