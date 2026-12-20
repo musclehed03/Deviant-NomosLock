@@ -72,6 +72,12 @@ const OCTAVE_EXPLAINED_RATIO: f64 = 0.85;
 /// candidate to beat the other before falling back to the heartland tie-break.
 const MEAN_STRENGTH_MARGIN: f64 = 0.05;
 
+/// Minimum triplet subdivision strength (`1/3` and `2/3` of the slow period)
+/// relative to beat strength indicating a `< HEARTLAND_MIN_BPM` candidate is a
+/// 3-beat compound/triplet bar (e.g. a 60 BPM bar in a 180/120 triplet march)
+/// rather than a true slow 4/4 beat (e.g. `drums_050` / `drums_060`).
+const TRIPLET_SUB_RATIO_MIN: f64 = 0.20;
+
 /// Even/odd accent ratio across all lanes that indicates a fast candidate
 /// (140–176 BPM) is actually locking onto 8th notes of half that tempo.
 /// True fast drum grooves sit around 1.05–1.20; 8th-note alternating patterns
@@ -218,6 +224,7 @@ struct GridProfile {
     odd_strength: f64,
     half_strength: f64,
     quarter_strength: f64,
+    triplet_strength: f64,
 }
 
 impl GridProfile {
@@ -253,6 +260,16 @@ impl GridProfile {
         } else {
             0.0
         }
+    }
+
+    /// True when substantial onset strength lands on the `1/3` and `2/3`
+    /// triplet subdivisions of this period and outweighs the straight `1/2`
+    /// offbeat (distinguishing compound/triple bars from slow 4/4 grooves).
+    fn has_triplet_pulse(self) -> bool {
+        let beats = self.beat_strength();
+        beats > 1e-6
+            && self.triplet_strength >= TRIPLET_SUB_RATIO_MIN * beats
+            && self.triplet_strength > self.half_strength
     }
 }
 
@@ -361,8 +378,14 @@ fn estimate_from_onsets(
                 let has_double_time_melody = ctx_profile.quarter_strength
                     >= 0.12 * ctx_profile.beat_strength()
                     && ctx_profile.quarter_share_of_offbeats() >= 0.30;
+                // A <70 BPM pulse with strong 1/3 and 2/3 triplet subdivisions
+                // (e.g. a 1.0 s 3/4 bar at 60 BPM in a 180/120 triplet march)
+                // is a bar-level sub-harmonic, not a slow 4/4 beat; lift it
+                // into the heartland (~120 BPM triplet-eighth grouping) while
+                // keeping straight slow 4/4 grooves (drums_050/060) untouched.
+                let has_triplet_bar = ctx_profile.has_triplet_pulse();
 
-                if has_double_time_melody {
+                if has_double_time_melody || has_triplet_bar {
                     winner = alt;
                     octave_corrected = true;
                 } else {
@@ -616,8 +639,8 @@ fn find_best_phase(onsets: &VecDeque<Onset>, period: f64) -> Seconds {
     }
 }
 
-/// Measure on-beat (even vs odd), half-beat (0.5), and quarter-beat (0.25/0.75)
-/// onset strength distribution relative to `(bpm, phase)`.
+/// Measure on-beat (even vs odd), half-beat (0.5), quarter-beat (0.25/0.75),
+/// and triplet (1/3, 2/3) onset strength distribution relative to `(bpm, phase)`.
 fn grid_profile(onsets: &VecDeque<Onset>, bpm: f64, phase: Seconds) -> GridProfile {
     let period = 60.0 / bpm;
     let tol = 0.12_f64.min(0.045 / period);
@@ -626,6 +649,7 @@ fn grid_profile(onsets: &VecDeque<Onset>, bpm: f64, phase: Seconds) -> GridProfi
         odd_strength: 0.0,
         half_strength: 0.0,
         quarter_strength: 0.0,
+        triplet_strength: 0.0,
     };
 
     for o in onsets {
@@ -646,6 +670,8 @@ fn grid_profile(onsets: &VecDeque<Onset>, bpm: f64, phase: Seconds) -> GridProfi
             profile.half_strength += w;
         } else if (cyc - 0.25).abs() <= tol || (cyc - 0.75).abs() <= tol {
             profile.quarter_strength += w;
+        } else if (cyc - (1.0 / 3.0)).abs() <= tol || (cyc - (2.0 / 3.0)).abs() <= tol {
+            profile.triplet_strength += w;
         }
     }
 
@@ -690,10 +716,16 @@ const DEFAULT_FRAME_DT: Seconds = 1024.0 / 44100.0;
 /// Cap per-frame elapsed time so pauses/seeks cannot inject giant vote spikes.
 const MAX_FRAME_DT: Seconds = 0.25;
 
-/// Minimum confidence-weighted persistence (confidence * seconds) required
-/// before emitting the first track-level lock. Filters out sub-second jitter
-/// while staying responsive (~0.7–1.0 s of solid lock).
-const MIN_INITIAL_LOCK_VOTE: f64 = 0.65;
+/// Minimum confidence-weighted persistence (true confidence * seconds) required
+/// before emitting the first track-level lock. Filters out brief rubato
+/// coincidences while locking in ~2.0–2.4 s on steady beats.
+const MIN_INITIAL_LOCK_VOTE: f64 = 1.65;
+
+/// Minimum share of total accumulated track votes that the leading tempo
+/// (together with its octave family) must hold before committing an initial
+/// lock. Keeps the tracker uncommitted when rubato/grid-less material scatters
+/// votes diffusely across unrelated BPM clusters.
+const MIN_INITIAL_LOCK_SHARE: f64 = 0.50;
 
 /// Cluster half-width (BPM) when aggregating votes around a candidate tempo.
 const VOTE_CLUSTER_RADIUS_BPM: f64 = 2.5;
@@ -701,6 +733,41 @@ const VOTE_CLUSTER_RADIUS_BPM: f64 = 2.5;
 /// A faster octave (2x) must hold at least this multiple of the slower
 /// period's track-level vote share to beat it.
 const OCTAVE_DOUBLE_CLEAR_FACTOR: f64 = 1.5;
+
+/// Non-octave metrical ratios checked when a challenger stands in a dotted or
+/// triplet relation to the locked tempo (`×3/2`, `×2/3`, `×4/3`, `×3/4`).
+const METRICAL_RATIOS: [f64; 4] = [3.0 / 2.0, 2.0 / 3.0, 4.0 / 3.0, 3.0 / 4.0];
+
+/// Relative BPM tolerance when matching octave or metrical relations.
+const METRICAL_REL_TOLERANCE: f64 = 0.05;
+
+/// Decisive accent-grid multiplier required for a metrical-relation candidate
+/// (`×3/2`, `×2/3`, `×4/3`, `×3/4`) to replace the locked incumbent.
+const METRICAL_ACCENT_DECISIVE_RATIO: f64 = 1.25;
+
+/// Minimum accumulated cluster vote (confidence-seconds) before a metrical
+/// candidate may replace the incumbent on accent-grid evidence.
+const METRICAL_REPLACE_MIN_VOTE: f64 = 2.0;
+
+/// Minimum ratio of metrical candidate vote to incumbent vote before accent-grid
+/// replacement is considered (guards against late tiny flukes).
+const METRICAL_REPLACE_MIN_VOTE_RATIO: f64 = 0.35;
+
+/// Minimum sustained challenger duration (seconds) required alongside decisive
+/// accent-grid or cumulative-vote overthrow evidence.
+const ACTIVE_OVERTHROW_MIN_SECONDS: Seconds = 1.0;
+
+/// Cumulative track-level vote lead required for a non-octave, non-metrical
+/// candidate that arrives in segmented bursts to overthrow a weaker early lock.
+const VOTE_OVERTHROW_FACTOR: f64 = 1.5;
+const VOTE_OVERTHROW_MIN_VOTE: f64 = 3.5;
+
+/// Bounded coalesced onset history retained by [`TempoDecision`] for computing
+/// track-level accent-grid and triplet-subdivision evidence.
+const MAX_TRACK_ONSETS: usize = 1024;
+/// Chunk duration (seconds) used when evaluating track-level accent-grid
+/// alignment (absorbs section phase shifts and mild drift across long tracks).
+const ACCENT_CHUNK_SECONDS: Seconds = 10.0;
 
 /// Fractional BPM tolerance within which live window estimates are treated as
 /// confirming or smoothly drifting the established track tempo.
@@ -730,15 +797,21 @@ struct ChallengerState {
 /// Track-level tempo decision layer wrapping [`OnsetTempoTracker`].
 ///
 /// Accumulates confidence-and-duration-weighted votes across the track,
+/// requires non-diffuse vote consensus before committing an initial lock,
 /// resolves half/double octave ties in favor of the slower period unless the
-/// double holds at least 1.5x the vote share, holds the established tempo
-/// across dropouts/breakdowns (hysteresis), and tracks both smooth tempo drift
-/// and sustained real tempo changes.
+/// double holds at least 1.5x the vote share (without halving compound/triplet
+/// grooves into bar-level sub-harmonics), guards metrical-relation transitions
+/// (`×3/2`, `×2/3`, `×4/3`, `×3/4`) with decisive track-level accent-grid
+/// evidence (`>= 1.25×`), holds the established tempo across dropouts
+/// (hysteresis), and tracks both smooth tempo drift and sustained real tempo
+/// changes.
 #[derive(Debug, Clone)]
 pub struct TempoDecision {
     tracker: OnsetTempoTracker,
     last_frame_at: Option<Seconds>,
     votes: [f64; HIST_BINS],
+    total_votes: f64,
+    track_onsets: VecDeque<Onset>,
     locked: Option<TempoEstimate>,
     challenger: Option<ChallengerState>,
 }
@@ -750,6 +823,8 @@ impl TempoDecision {
             tracker: OnsetTempoTracker::new(),
             last_frame_at: None,
             votes: [0.0; HIST_BINS],
+            total_votes: 0.0,
+            track_onsets: VecDeque::with_capacity(MAX_TRACK_ONSETS),
             locked: None,
             challenger: None,
         }
@@ -766,6 +841,24 @@ impl TempoDecision {
         self.tracker.estimate()
     }
 
+    fn record_track_onset(&mut self, onset: Onset) {
+        if let Some(last) = self.track_onsets.back_mut() {
+            if onset.at < last.at {
+                return;
+            }
+            if onset.at - last.at < ALL_LANE_MERGE_SECONDS {
+                if onset.strength > last.strength {
+                    last.strength = onset.strength;
+                }
+                return;
+            }
+        }
+        if self.track_onsets.len() == MAX_TRACK_ONSETS {
+            self.track_onsets.pop_front();
+        }
+        self.track_onsets.push_back(onset);
+    }
+
     /// Feed one analysis frame into the window tracker and update the
     /// track-level decision.
     pub fn push(&mut self, frame: &AnalysisFrame) {
@@ -776,6 +869,10 @@ impl TempoDecision {
         };
         if self.last_frame_at.is_none_or(|prev| frame.at >= prev) {
             self.last_frame_at = Some(frame.at);
+        }
+
+        for &onset in &frame.onsets {
+            self.record_track_onset(onset);
         }
 
         self.tracker.push(frame);
@@ -808,6 +905,8 @@ impl TempoDecision {
         self.tracker.reset();
         self.last_frame_at = None;
         self.votes = [0.0; HIST_BINS];
+        self.total_votes = 0.0;
+        self.track_onsets.clear();
         self.locked = None;
         self.challenger = None;
     }
@@ -815,13 +914,27 @@ impl TempoDecision {
     fn deposit_vote(&mut self, bpm: f64, weight: f64) {
         let center = (bpm.clamp(MIN_BPM, MAX_BPM) - MIN_BPM) / HIST_STEP_BPM;
         let base = center.round() as isize;
+        let mut kernels = [(0_usize, 0.0_f64); 5];
+        let mut count = 0_usize;
+        let mut kernel_sum = 0.0_f64;
         for offset in -2_isize..=2_isize {
             let idx = base + offset;
             if (0..HIST_BINS as isize).contains(&idx) {
                 let dist = (center - idx as f64).abs();
                 let kernel = (1.0 - dist / 2.5).max(0.0);
-                self.votes[idx as usize] += weight * kernel;
+                if kernel > 0.0 {
+                    kernels[count] = (idx as usize, kernel);
+                    count += 1;
+                    kernel_sum += kernel;
+                }
             }
+        }
+        if kernel_sum > 0.0 {
+            let scale = weight / kernel_sum;
+            for &(idx, k) in &kernels[..count] {
+                self.votes[idx] += k * scale;
+            }
+            self.total_votes += weight;
         }
     }
 
@@ -855,6 +968,28 @@ impl TempoDecision {
         (sum_w, mean_bpm)
     }
 
+    /// Total vote held by `center_bpm` plus its non-overlapping half/double
+    /// octave clusters (used to distinguish genuine octave-split grooves from
+    /// diffuse rubato scatter across unrelated BPMs).
+    fn octave_family_vote(&self, center_bpm: f64) -> f64 {
+        let mut sum = self.cluster_vote(center_bpm).0;
+        let half = center_bpm * 0.5;
+        if half >= MIN_BPM && (center_bpm - half) > 2.0 * VOTE_CLUSTER_RADIUS_BPM {
+            sum += self.cluster_vote(half).0;
+        }
+        let double = center_bpm * 2.0;
+        if double <= MAX_BPM && (double - center_bpm) > 2.0 * VOTE_CLUSTER_RADIUS_BPM {
+            sum += self.cluster_vote(double).0;
+        }
+        sum
+    }
+
+    /// Track-level strength-weighted on-beat accent-grid score at `bpm`,
+    /// aggregated across 10-second chunks of `self.track_onsets`.
+    fn accent_grid_evidence(&self, bpm: f64) -> f64 {
+        track_accent_grid_score(&self.track_onsets, bpm)
+    }
+
     /// Pick the leading track-level candidate from the vote histogram, applying
     /// the slower-period octave bias (a double must hold at least 1.5x the vote
     /// share of its half to win).
@@ -874,11 +1009,16 @@ impl TempoDecision {
         let (peak_vote, mean_bpm) = self.cluster_vote(peak_bpm);
 
         // Slower-period octave bias: when half-tempo also accumulated votes and
-        // the double is not at least 1.5x stronger, prefer the slower period.
+        // the double is not at least 1.5x stronger, prefer the slower period
+        // (unless the slower period is a sub-heartland triplet bar).
         let half_bpm = mean_bpm * 0.5;
         if half_bpm >= MIN_BPM {
             let (half_vote, half_mean) = self.cluster_vote(half_bpm);
-            if half_vote > 0.0 && peak_vote < OCTAVE_DOUBLE_CLEAR_FACTOR * half_vote {
+            if half_vote > 0.0
+                && peak_vote < OCTAVE_DOUBLE_CLEAR_FACTOR * half_vote
+                && !(half_mean < HEARTLAND_MIN_BPM
+                    && track_has_triplet_subdivisions(&self.track_onsets, half_mean))
+            {
                 return Some((half_mean, half_vote, true));
             }
         }
@@ -890,14 +1030,23 @@ impl TempoDecision {
         let Some((cand_bpm, cand_vote, bias_folded)) = self.leading_vote_candidate() else {
             return;
         };
-        if cand_vote >= MIN_INITIAL_LOCK_VOTE {
-            self.locked = Some(TempoEstimate {
-                bpm: cand_bpm.clamp(MIN_BPM, MAX_BPM),
-                confidence: est.confidence,
-                octave_corrected: est.octave_corrected || bias_folded,
-            });
-            self.challenger = None;
+        if cand_vote < MIN_INITIAL_LOCK_VOTE {
+            return;
         }
+        let family_share = if self.total_votes > 1e-9 {
+            self.octave_family_vote(cand_bpm) / self.total_votes
+        } else {
+            0.0
+        };
+        if family_share < MIN_INITIAL_LOCK_SHARE {
+            return;
+        }
+        self.locked = Some(TempoEstimate {
+            bpm: cand_bpm.clamp(MIN_BPM, MAX_BPM),
+            confidence: est.confidence,
+            octave_corrected: est.octave_corrected || bias_folded,
+        });
+        self.challenger = None;
     }
 
     fn update_locked(
@@ -944,8 +1093,10 @@ impl TempoDecision {
         self.challenger = Some(ch);
 
         // Octave relation checks against the established lock.
-        let is_double_of_locked = (ch.bpm - cur.bpm * 2.0).abs() / (cur.bpm * 2.0) <= 0.05;
-        let is_half_of_locked = (ch.bpm - cur.bpm * 0.5).abs() / (cur.bpm * 0.5) <= 0.05;
+        let is_double_of_locked =
+            (ch.bpm - cur.bpm * 2.0).abs() / (cur.bpm * 2.0) <= METRICAL_REL_TOLERANCE;
+        let is_half_of_locked =
+            (ch.bpm - cur.bpm * 0.5).abs() / (cur.bpm * 0.5) <= METRICAL_REL_TOLERANCE;
 
         if is_double_of_locked {
             // Slower-period bias: only move UP to 2x if the double is clearly
@@ -968,6 +1119,13 @@ impl TempoDecision {
         }
 
         if is_half_of_locked {
+            // Do not halve a heartland tempo into a sub-heartland triplet bar
+            // (e.g. halving ~120 BPM into a 60 BPM 3-beat bar).
+            if ch.bpm < HEARTLAND_MIN_BPM
+                && track_has_triplet_subdivisions(&self.track_onsets, ch.bpm)
+            {
+                return;
+            }
             // Slower-period bias: fold DOWN to half once the fast lock no longer
             // holds a 1.5x vote advantage and the slower read is sustained.
             let (fast_vote, _) = self.cluster_vote(cur.bpm);
@@ -986,7 +1144,63 @@ impl TempoDecision {
             return;
         }
 
-        // Genuine mid-track tempo change (non-octave): switch once sustained.
+        // Metrical relation checks (×3/2, ×2/3, ×4/3, ×3/4): a candidate at a
+        // dotted or triplet relation may ONLY replace the incumbent when its
+        // track-level accent-grid evidence is decisively stronger
+        // (>= METRICAL_ACCENT_DECISIVE_RATIO).
+        if is_metrical_relation(ch.bpm, cur.bpm) {
+            let (cur_vote, _) = self.cluster_vote(cur.bpm);
+            let (cand_vote, cand_mean) = self.cluster_vote(ch.bpm);
+            if ch.duration >= ACTIVE_OVERTHROW_MIN_SECONDS
+                && cand_vote >= METRICAL_REPLACE_MIN_VOTE
+                && cand_vote >= cur_vote * METRICAL_REPLACE_MIN_VOTE_RATIO
+            {
+                let cur_accent = self.accent_grid_evidence(cur.bpm);
+                let cand_accent = self.accent_grid_evidence(cand_mean);
+                if cur_accent > 1e-6 && cand_accent >= cur_accent * METRICAL_ACCENT_DECISIVE_RATIO {
+                    let mean_conf = (ch.vote / ch.duration.max(1e-6)) as f32;
+                    self.locked = Some(TempoEstimate {
+                        bpm: cand_mean.clamp(MIN_BPM, MAX_BPM),
+                        confidence: Confidence::new(mean_conf.max(MIN_CONFIDENCE)),
+                        octave_corrected: ch.octave_corrected,
+                    });
+                    self.challenger = None;
+                }
+            }
+            return;
+        }
+
+        // Cumulative vote-leader or accent-backed overthrow: when a non-octave,
+        // non-metrical tempo arrives across multiple sections and either
+        // decisively outvotes a weak early lock (1.5x) OR leads in cumulative
+        // votes with decisively stronger track-level accent-grid alignment
+        // (>= 1.25x), promote the track-level leader without requiring one
+        // unbroken 4 s burst.
+        let (cur_vote, _) = self.cluster_vote(cur.bpm);
+        let (cand_vote, cand_mean) = self.cluster_vote(ch.bpm);
+        if ch.duration >= ACTIVE_OVERTHROW_MIN_SECONDS {
+            let vote_leader = cand_vote >= VOTE_OVERTHROW_MIN_VOTE
+                && cand_vote >= cur_vote * VOTE_OVERTHROW_FACTOR;
+            let accent_leader =
+                cand_vote >= METRICAL_REPLACE_MIN_VOTE && cand_vote >= cur_vote && {
+                    let cur_accent = self.accent_grid_evidence(cur.bpm);
+                    let cand_accent = self.accent_grid_evidence(cand_mean);
+                    cur_accent > 1e-6 && cand_accent >= cur_accent * METRICAL_ACCENT_DECISIVE_RATIO
+                };
+            if vote_leader || accent_leader {
+                let mean_conf = (ch.vote / ch.duration.max(1e-6)) as f32;
+                self.locked = Some(TempoEstimate {
+                    bpm: cand_mean.clamp(MIN_BPM, MAX_BPM),
+                    confidence: Confidence::new(mean_conf.max(MIN_CONFIDENCE)),
+                    octave_corrected: ch.octave_corrected,
+                });
+                self.challenger = None;
+                return;
+            }
+        }
+
+        // Genuine mid-track tempo change (non-octave, non-metrical): switch
+        // once sustained.
         let sustained_high_conf =
             ch.duration >= TEMPO_CHANGE_MIN_SECONDS && ch.vote >= TEMPO_CHANGE_MIN_VOTE;
         let sustained_long = ch.duration >= TEMPO_CHANGE_MIN_SECONDS * 1.5;
@@ -996,6 +1210,7 @@ impl TempoDecision {
             for v in &mut self.votes {
                 *v *= 0.25;
             }
+            self.total_votes *= 0.25;
             self.deposit_vote(ch.bpm, ch.vote);
             let mean_conf = (ch.vote / ch.duration.max(1e-6)) as f32;
             self.locked = Some(TempoEstimate {
@@ -1005,6 +1220,153 @@ impl TempoDecision {
             });
             self.challenger = None;
         }
+    }
+}
+
+/// True when `candidate_bpm` stands in a dotted or triplet metrical relation
+/// (`×3/2`, `×2/3`, `×4/3`, `×3/4`) to `incumbent_bpm`.
+fn is_metrical_relation(candidate_bpm: f64, incumbent_bpm: f64) -> bool {
+    if incumbent_bpm <= 0.0 {
+        return false;
+    }
+    let ratio = candidate_bpm / incumbent_bpm;
+    METRICAL_RATIOS
+        .iter()
+        .any(|&r| (ratio - r).abs() / r <= METRICAL_REL_TOLERANCE)
+}
+
+/// Evaluate strength-weighted on-beat accent-grid alignment of `onsets` at
+/// `bpm`, partitioned into 10-second chunks so section phase shifts do not wash
+/// out real periodicity across long tracks.
+fn track_accent_grid_score(onsets: &VecDeque<Onset>, bpm: f64) -> f64 {
+    if onsets.len() < MIN_ONSETS || !(MIN_BPM..=MAX_BPM).contains(&bpm) {
+        return 0.0;
+    }
+    let period = 60.0 / bpm;
+    let tol = phase_tolerance_cycles(period);
+    let mut chunk_start = 0_usize;
+    let mut on_beat_sum = 0.0_f64;
+    let mut total_sum = 0.0_f64;
+
+    while chunk_start < onsets.len() {
+        let t0 = onsets[chunk_start].at;
+        let mut chunk_end = chunk_start + 1;
+        while chunk_end < onsets.len() && onsets[chunk_end].at - t0 < ACCENT_CHUNK_SECONDS {
+            chunk_end += 1;
+        }
+        if chunk_end - chunk_start >= MIN_ONSETS {
+            let phi = find_best_phase_range(onsets, chunk_start, chunk_end, period);
+            for &o in onsets.range(chunk_start..chunk_end) {
+                let w = f64::from(o.strength).max(0.05);
+                total_sum += w;
+                let cyc = ((o.at - phi) / period).rem_euclid(1.0);
+                let d = cyc.min(1.0 - cyc);
+                if d <= tol {
+                    on_beat_sum += w * (1.0 - d / tol);
+                }
+            }
+        }
+        chunk_start = chunk_end;
+    }
+
+    if total_sum > 0.0 {
+        on_beat_sum / total_sum
+    } else {
+        0.0
+    }
+}
+
+/// True when `onsets` exhibit substantial `1/3` and `2/3` triplet-subdivision
+/// strength relative to the on-beat strength at `bpm` (exceeding straight `1/2`
+/// offbeats), evaluated in 10-second chunks.
+fn track_has_triplet_subdivisions(onsets: &VecDeque<Onset>, bpm: f64) -> bool {
+    if onsets.len() < MIN_ONSETS || !(MIN_BPM..=MAX_BPM).contains(&bpm) {
+        return false;
+    }
+    let period = 60.0 / bpm;
+    let tol = 0.12_f64.min(0.045 / period);
+    let mut chunk_start = 0_usize;
+    let mut beat_sum = 0.0_f64;
+    let mut half_sum = 0.0_f64;
+    let mut trip_sum = 0.0_f64;
+
+    while chunk_start < onsets.len() {
+        let t0 = onsets[chunk_start].at;
+        let mut chunk_end = chunk_start + 1;
+        while chunk_end < onsets.len() && onsets[chunk_end].at - t0 < ACCENT_CHUNK_SECONDS {
+            chunk_end += 1;
+        }
+        if chunk_end - chunk_start >= MIN_ONSETS {
+            let phi = find_best_phase_range(onsets, chunk_start, chunk_end, period);
+            for &o in onsets.range(chunk_start..chunk_end) {
+                let w = f64::from(o.strength).max(0.05);
+                let cyc = ((o.at - phi) / period).rem_euclid(1.0);
+                let d_beat = cyc.min(1.0 - cyc);
+                if d_beat <= tol {
+                    beat_sum += w;
+                } else if (cyc - 0.5).abs() <= tol {
+                    half_sum += w;
+                } else if (cyc - (1.0 / 3.0)).abs() <= tol || (cyc - (2.0 / 3.0)).abs() <= tol {
+                    trip_sum += w;
+                }
+            }
+        }
+        chunk_start = chunk_end;
+    }
+
+    beat_sum > 1e-6 && trip_sum >= TRIPLET_SUB_RATIO_MIN * beat_sum && trip_sum > half_sum
+}
+
+/// 24-bin peak phase finder over `onsets[start..end]`.
+fn find_best_phase_range(
+    onsets: &VecDeque<Onset>,
+    start: usize,
+    end: usize,
+    period: f64,
+) -> Seconds {
+    let mut bins = [0.0_f64; PHASE_BINS];
+    for &o in onsets.range(start..end) {
+        let cyc = (o.at / period).rem_euclid(1.0);
+        let pos = cyc * (PHASE_BINS as f64);
+        let center = (pos.round() as usize) % PHASE_BINS;
+        let w = f64::from(o.strength).max(0.05);
+        bins[center] += w;
+        bins[(center + 1) % PHASE_BINS] += 0.5 * w;
+        bins[(center + PHASE_BINS - 1) % PHASE_BINS] += 0.5 * w;
+    }
+
+    let mut best_bin = 0_usize;
+    let mut best_val = -1.0_f64;
+    for (idx, &val) in bins.iter().enumerate() {
+        if val > best_val {
+            best_val = val;
+            best_bin = idx;
+        }
+    }
+
+    let coarse_cyc = (best_bin as f64) / (PHASE_BINS as f64);
+    let tol = phase_tolerance_cycles(period).max(1.0 / (PHASE_BINS as f64));
+
+    let mut sum_sin = 0.0_f64;
+    let mut sum_cos = 0.0_f64;
+    let mut matched = false;
+    for &o in onsets.range(start..end) {
+        let cyc = (o.at / period).rem_euclid(1.0);
+        let diff = (cyc - coarse_cyc).abs();
+        let dist = diff.min(1.0 - diff);
+        if dist <= tol {
+            let angle = TAU * cyc;
+            let w = f64::from(o.strength).max(0.05);
+            sum_sin += w * angle.sin();
+            sum_cos += w * angle.cos();
+            matched = true;
+        }
+    }
+
+    if matched && (sum_sin.abs() > 1e-9 || sum_cos.abs() > 1e-9) {
+        (sum_sin.atan2(sum_cos) / TAU).rem_euclid(1.0) * period
+    } else {
+        coarse_cyc * period
     }
 }
 
@@ -1212,5 +1574,167 @@ mod tests {
             "expected 180, got {winner2:.2}"
         );
         assert!(!folded2);
+    }
+
+    #[test]
+    fn metrical_relation_replacement_requires_decisive_accent_evidence() {
+        // Case 1: Lock onto a genuine 105 BPM pulse, then present a weaker
+        // 140 BPM (×4/3) metrical challenger — must stay on 105 BPM.
+        let mut guard = TempoDecision::new();
+        let period_105 = 60.0 / 105.0;
+        for i in 0..40 {
+            let t = 0.5 + i as f64 * period_105;
+            guard.record_track_onset(Onset {
+                at: t,
+                lane: 1,
+                strength: 0.8,
+            });
+        }
+        guard.deposit_vote(105.0, 6.0);
+        guard.locked = Some(TempoEstimate {
+            bpm: 105.0,
+            confidence: Confidence::new(0.75),
+            octave_corrected: false,
+        });
+        assert!(
+            guard.accent_grid_evidence(140.0)
+                < guard.accent_grid_evidence(105.0) * METRICAL_ACCENT_DECISIVE_RATIO
+        );
+        let est_140 = TempoEstimate {
+            bpm: 140.0,
+            confidence: Confidence::new(0.72),
+            octave_corrected: false,
+        };
+        for _ in 0..240 {
+            let dt = 0.025;
+            let vw = f64::from(est_140.confidence.score()) * dt;
+            guard.deposit_vote(est_140.bpm, vw);
+            let cur = guard.locked.unwrap();
+            guard.update_locked(cur, est_140, dt, vw);
+        }
+        assert!(
+            (guard.current().unwrap().bpm - 105.0).abs() < 1.0,
+            "weaker ×4/3 metrical challenger must not replace 105, got {:.2}",
+            guard.current().unwrap().bpm
+        );
+
+        // Case 2: Incumbent locked on 90 BPM (×2/3) while the actual track
+        // onset grid is 135 BPM (×3/2) — once 135 accumulates window support,
+        // decisive accent-grid evidence (>= METRICAL_ACCENT_DECISIVE_RATIO)
+        // must replace 90 with 135.
+        let mut promote = TempoDecision::new();
+        let period_135 = 60.0 / 135.0;
+        for i in 0..45 {
+            let t = 0.5 + i as f64 * period_135;
+            promote.record_track_onset(Onset {
+                at: t,
+                lane: 1,
+                strength: 0.8,
+            });
+        }
+        let acc_90 = promote.accent_grid_evidence(90.0);
+        let acc_135 = promote.accent_grid_evidence(135.0);
+        assert!(
+            acc_135 >= acc_90 * METRICAL_ACCENT_DECISIVE_RATIO,
+            "expected decisive accent advantage at 135 ({acc_135:.3}) vs 90 ({acc_90:.3})"
+        );
+        promote.deposit_vote(90.0, 4.0);
+        promote.locked = Some(TempoEstimate {
+            bpm: 90.0,
+            confidence: Confidence::new(0.70),
+            octave_corrected: false,
+        });
+        let est_135 = TempoEstimate {
+            bpm: 135.0,
+            confidence: Confidence::new(0.75),
+            octave_corrected: false,
+        };
+        for _ in 0..140 {
+            let dt = 0.025;
+            let vw = f64::from(est_135.confidence.score()) * dt;
+            promote.deposit_vote(est_135.bpm, vw);
+            let cur = promote.locked.unwrap();
+            promote.update_locked(cur, est_135, dt, vw);
+        }
+        assert!(
+            (promote.current().unwrap().bpm - 135.0).abs() < 1.5,
+            "decisively stronger ×3/2 challenger must replace 90 with 135, got {:.2}",
+            promote.current().unwrap().bpm
+        );
+    }
+
+    #[test]
+    fn triplet_bar_pulse_lifts_out_of_sub_heartland_and_resists_halving() {
+        // 3/4 / compound triplet march: 1.0 s bar (60 BPM) with strong beat-1
+        // kicks and triplet beats at 1/3 (0.333 s) and 2/3 (0.667 s).
+        let mut tracker = OnsetTempoTracker::new();
+        let mut decision = TempoDecision::new();
+        for bar in 0..14 {
+            let base = 0.5 + bar as f64;
+            let f1 = frame_with_onset(base, 0, 0.85);
+            let f2 = frame_with_onset(base + 1.0 / 3.0, 1, 0.40);
+            let f3 = frame_with_onset(base + 2.0 / 3.0, 1, 0.55);
+            tracker.push(&f1);
+            tracker.push(&f2);
+            tracker.push(&f3);
+            decision.push(&f1);
+            decision.push(&f2);
+            decision.push(&f3);
+        }
+        let est = tracker.estimate().expect("expected window lock");
+        assert!(
+            est.bpm > HEARTLAND_MIN_BPM,
+            "triplet bar must not remain at 60 BPM sub-harmonic, got {:.2}",
+            est.bpm
+        );
+        // Verify TempoDecision refuses to halve a locked 120 BPM reading down
+        // to 60 BPM when the track onset stream carries triplet subdivisions.
+        assert!(track_has_triplet_subdivisions(&decision.track_onsets, 60.0));
+        decision.locked = Some(TempoEstimate {
+            bpm: 120.0,
+            confidence: Confidence::new(0.75),
+            octave_corrected: false,
+        });
+        decision.deposit_vote(120.0, 4.0);
+        let est_60 = TempoEstimate {
+            bpm: 60.0,
+            confidence: Confidence::new(0.75),
+            octave_corrected: false,
+        };
+        for _ in 0..200 {
+            let dt = 0.025;
+            let vw = f64::from(est_60.confidence.score()) * dt;
+            decision.deposit_vote(est_60.bpm, vw);
+            let cur = decision.locked.unwrap();
+            decision.update_locked(cur, est_60, dt, vw);
+        }
+        assert!(
+            (decision.current().unwrap().bpm - 120.0).abs() < 2.0,
+            "triplet-backed 120 BPM lock must not halve to 60, got {:.2}",
+            decision.current().unwrap().bpm
+        );
+    }
+
+    #[test]
+    fn diffuse_votes_across_unrelated_clusters_stay_uncommitted() {
+        let mut decision = TempoDecision::new();
+        // Mirror a rubato track whose votes scatter across five unrelated BPMs;
+        // even when the top cluster exceeds MIN_INITIAL_LOCK_VOTE, its share
+        // (3.2 / 9.0 = 36% < 50%) is diffuse and must stay uncommitted.
+        decision.deposit_vote(93.0, 1.25);
+        decision.deposit_vote(127.0, 1.60);
+        decision.deposit_vote(85.0, 1.55);
+        decision.deposit_vote(70.5, 1.40);
+        decision.deposit_vote(102.0, 3.20);
+        decision.try_initial_lock(TempoEstimate {
+            bpm: 102.0,
+            confidence: Confidence::new(0.67),
+            octave_corrected: false,
+        });
+        assert!(
+            decision.current().is_none(),
+            "diffuse rubato votes must abstain, got {:?}",
+            decision.current()
+        );
     }
 }
