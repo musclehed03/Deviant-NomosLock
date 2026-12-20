@@ -3,11 +3,12 @@
 //! Reads `corpus/manifest.json` from the workspace root and runs every
 //! available WAV through the 1024-sample block pipeline:
 //! - Files with a numeric `expected_bpm`: estimate must be within ±2 BPM of
-//!   expected (known Batch 3B analyzer-pending files `gong_075.wav` and
-//!   `didge_108.wav` are skipped here until Batch 3B lands).
+//!   expected (including long-tail gongs, drones, music box, jaw harp, mbira,
+//!   and wave-2 exotic instruments).
 //! - `drift_120_126.wav`: estimate must land in 120..=127 BPM.
 //! - Files with `expected_bpm: null` (`nobeat_noise`, `theremin_probe`,
-//!   `khoomei_probe`, `didge_pure`): estimate must be `None`.
+//!   `khoomei_probe`, `didge_pure`, `leslie_probe`, `rainstick_probe`,
+//!   `xaphoon_probe`): estimate must be `None`.
 //! - If `corpus/` or any WAV is missing, skip gracefully.
 
 use std::fs;
@@ -21,10 +22,6 @@ use lumi_core::tempo::{TempoEstimate, TempoTracker};
 
 const BLOCK_FRAMES: usize = 1024;
 const BPM_TOLERANCE: f64 = 2.0;
-
-/// Known analyzer-level failures deferred to Batch 3B (spectral-flux / envelope
-/// onset detection for long-tail gongs and amplitude-pulsed didgeridoo drones).
-const BATCH_3B_PENDING: &[&str] = &["gong_075.wav", "didge_108.wav"];
 
 #[derive(Debug)]
 enum ExpectedBpm {
@@ -224,9 +221,6 @@ where
     let mut tested = 0_usize;
 
     for entry in &entries {
-        if BATCH_3B_PENDING.contains(&entry.file.as_str()) {
-            continue;
-        }
         let wav_path = dir.join(&entry.file);
         if !wav_path.exists() {
             eprintln!("skipping missing corpus WAV: {}", wav_path.display());

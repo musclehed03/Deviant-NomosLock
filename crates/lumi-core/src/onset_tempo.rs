@@ -398,7 +398,8 @@ fn estimate_from_onsets(
         let pri_asym = pri_profile.asymmetry();
 
         let above_fast_heartland = raw_winner.bpm > FAST_HEARTLAND_MAX_BPM
-            && !(sub_ratio >= 0.48 && all_asym < 1.35 && pri_asym < 1.35);
+            && (raw_winner.bpm > 190.0
+                || !(sub_ratio >= 0.48 && all_asym < 1.35 && pri_asym < 1.35));
         let strong_accent_alternation = all_asym >= HALVE_ASYMMETRY_THRESHOLD && sub_ratio < 0.40;
 
         if above_fast_heartland || strong_accent_alternation {
