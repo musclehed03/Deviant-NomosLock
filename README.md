@@ -1,3 +1,7 @@
+[![Title card](title-card.png)](https://github.com/musclehed03)
+
+[github.com/musclehed03](https://github.com/musclehed03) · [dollhousedeviants.com](https://dollhousedeviants.com)
+
 # Lumi-Core Engine
 
 The shared beat and audio-intelligence core for Dollhouse Deviants
