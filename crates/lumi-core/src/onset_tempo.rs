@@ -786,6 +786,102 @@ const TEMPO_CHANGE_MIN_VOTE: f64 = 2.7;
 /// track-level votes no longer favor the faster octave by 1.5x.
 const OCTAVE_HALVE_MIN_SECONDS: Seconds = 2.5;
 
+/// Width (seconds) of each time bucket used to track recurring tempo agreement
+/// across a track's span.
+const AGREEMENT_BUCKET_SECONDS: Seconds = 2.0;
+
+/// Sustained-agreement credit constants (see `docs/BENCHMARK-DIAGNOSIS-2026-12-19.md`):
+/// on GTZAN, ~25% of strict abstentions are right-but-starved (e.g. hiphop.00000
+/// at 10% locks, hiphop.00004 at 11%, classical.00001 at 11%) where the window
+/// tracker finds the right period across multiple time slots but falls short of
+/// `MIN_INITIAL_LOCK_VOTE = 1.65`, and ~33% are level-split across metrical
+/// relatives. Weighting recurring windows (`+0.35` per extra distinct 2 s slot,
+/// capped at +6 slots) and track-span duration (`+0.25` per 10 s span, capped at
+/// 20 s) rewards intermittent agreement with the *same* period while refusing
+/// scattered one-off windows.
+const SUSTAINED_RECURRENCE_STEP: f64 = 0.35;
+const SUSTAINED_RECURRENCE_MAX_EXTRA: f64 = 6.0;
+const SUSTAINED_SPAN_STEP_PER_10S: f64 = 0.25;
+const SUSTAINED_SPAN_MAX_UNITS: f64 = 2.0;
+
+/// Minimum raw cluster vote (confidence-seconds) for an unlocked candidate that
+/// recurs across >= 2 distinct 2-second track windows.
+const BEST_EFFORT_MIN_RECURRING_VOTE: f64 = 0.30;
+/// Minimum octave-family vote share for a recurring unlocked candidate (rejects
+/// diffuse multi-basin scatter).
+const BEST_EFFORT_MIN_FAMILY_SHARE: f64 = 0.30;
+/// Minimum raw cluster vote for a single contiguous burst that just missed
+/// `MIN_INITIAL_LOCK_VOTE`.
+const BEST_EFFORT_MIN_SINGLE_BURST_VOTE: f64 = 0.85;
+/// Minimum octave-family share for a single-burst unlocked candidate.
+const BEST_EFFORT_MIN_SINGLE_BURST_SHARE: f64 = 0.45;
+
+/// Sub-threshold best-effort tempo candidate produced when the strict decision
+/// layer has not locked.
+///
+/// Intentionally a distinct type from [`TempoEstimate`] with **no** conversion
+/// into `TempoEstimate`, so a best-effort estimate can never be represented as
+/// a strict performer clock lock anywhere downstream at the type level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BestEffortEstimate {
+    /// Leading candidate tempo in beats per minute.
+    pub bpm: f64,
+    /// Honest sub-lock confidence score (strictly `< MIN_CONFIDENCE`).
+    pub confidence: Confidence,
+    /// Whether octave bias/folding was applied to this candidate.
+    pub octave_corrected: bool,
+    /// Number of distinct 2-second track windows in which this tempo recurred.
+    pub recurring_windows: u32,
+    /// Elapsed span (seconds) between the earliest and latest agreeing window.
+    pub agreement_span_s: Seconds,
+}
+
+/// Explicit readout mode returned by [`TempoDecision::best_effort`].
+///
+/// Enforces at the type level that callers distinguish a strict performer-grade
+/// [`TempoReadout::Locked`] lock from an unlocked [`TempoReadout::BestEffort`]
+/// candidate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TempoReadout {
+    /// Strict decision layer locked onto this tempo (identical to
+    /// [`TempoDecision::current`]).
+    Locked(TempoEstimate),
+    /// Strict decision layer abstained; leading sustained-agreement candidate.
+    BestEffort(BestEffortEstimate),
+}
+
+impl TempoReadout {
+    /// True iff this readout came from a strict lock (`TempoReadout::Locked`).
+    pub fn is_locked(&self) -> bool {
+        matches!(self, TempoReadout::Locked(_))
+    }
+
+    /// Estimated BPM regardless of readout mode.
+    pub fn bpm(&self) -> f64 {
+        match self {
+            TempoReadout::Locked(est) => est.bpm,
+            TempoReadout::BestEffort(be) => be.bpm,
+        }
+    }
+
+    /// Confidence score associated with this readout.
+    pub fn confidence(&self) -> Confidence {
+        match self {
+            TempoReadout::Locked(est) => est.confidence,
+            TempoReadout::BestEffort(be) => be.confidence,
+        }
+    }
+
+    /// Extract the strict [`TempoEstimate`] **only** if locked; returns `None`
+    /// for [`TempoReadout::BestEffort`].
+    pub fn locked(&self) -> Option<TempoEstimate> {
+        match self {
+            TempoReadout::Locked(est) => Some(*est),
+            TempoReadout::BestEffort(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ChallengerState {
     bpm: f64,
@@ -808,9 +904,15 @@ struct ChallengerState {
 #[derive(Debug, Clone)]
 pub struct TempoDecision {
     tracker: OnsetTempoTracker,
+    first_frame_at: Option<Seconds>,
     last_frame_at: Option<Seconds>,
     votes: [f64; HIST_BINS],
     total_votes: f64,
+    // Per-bin temporal recurrence metadata for sustained-agreement evidence
+    // (does not alter strict `votes` / `locked` behavior).
+    seen_buckets: [u64; HIST_BINS],
+    first_seen_at: [f32; HIST_BINS],
+    last_seen_at: [f32; HIST_BINS],
     track_onsets: VecDeque<Onset>,
     locked: Option<TempoEstimate>,
     challenger: Option<ChallengerState>,
@@ -821,9 +923,13 @@ impl TempoDecision {
     pub fn new() -> Self {
         Self {
             tracker: OnsetTempoTracker::new(),
+            first_frame_at: None,
             last_frame_at: None,
             votes: [0.0; HIST_BINS],
             total_votes: 0.0,
+            seen_buckets: [0; HIST_BINS],
+            first_seen_at: [f32::NAN; HIST_BINS],
+            last_seen_at: [f32::NAN; HIST_BINS],
             track_onsets: VecDeque::with_capacity(MAX_TRACK_ONSETS),
             locked: None,
             challenger: None,
@@ -834,6 +940,105 @@ impl TempoDecision {
     /// been established.
     pub fn current(&self) -> Option<TempoEstimate> {
         self.locked
+    }
+
+    /// Best-effort tempo readout beside the strict [`Self::current`] API.
+    ///
+    /// - If the strict decision layer is locked, returns
+    ///   `Some(TempoReadout::Locked(est))`.
+    /// - If strict abstained, scores candidate clusters by **sustained-agreement
+    ///   evidence** (raw confidence-seconds weighted by distinct recurring 2 s
+    ///   windows and temporal span across the track) and returns
+    ///   `Some(TempoReadout::BestEffort(_))` when a coherent candidate clears
+    ///   the recurrence/share floor, or `None` when evidence is silent or
+    ///   diffusely scattered across unrelated one-off windows.
+    ///
+    /// Never alters strict lock state (`self.current()` is untouched).
+    pub fn best_effort(&self) -> Option<TempoReadout> {
+        if let Some(est) = self.locked {
+            return Some(TempoReadout::Locked(est));
+        }
+        if self.total_votes <= 1e-9 {
+            return None;
+        }
+
+        let mut best_bpm = 0.0_f64;
+        let mut best_raw = 0.0_f64;
+        let mut best_sustained = 0.0_f64;
+        let mut best_windows = 0_u32;
+        let mut best_span = 0.0_f64;
+
+        for idx in 0..HIST_BINS {
+            if self.votes[idx] <= 0.0 {
+                continue;
+            }
+            let center_bpm = MIN_BPM + (idx as f64) * HIST_STEP_BPM;
+            let (raw_vote, mean_bpm, windows, span_s, sustained) =
+                self.sustained_cluster_evidence(center_bpm);
+            if sustained > best_sustained {
+                best_bpm = mean_bpm;
+                best_raw = raw_vote;
+                best_sustained = sustained;
+                best_windows = windows;
+                best_span = span_s;
+            }
+        }
+
+        if best_sustained <= 0.0 {
+            return None;
+        }
+
+        // Apply the same slower-period octave bias as the strict layer when a
+        // recurring half-tempo cluster exists and the double does not beat it
+        // by at least 1.5x sustained score.
+        let mut chosen_bpm = best_bpm;
+        let mut chosen_raw = best_raw;
+        let mut chosen_sustained = best_sustained;
+        let mut chosen_windows = best_windows;
+        let mut chosen_span = best_span;
+        let mut octave_corrected = false;
+
+        let half_bpm = best_bpm * 0.5;
+        if half_bpm >= MIN_BPM {
+            let (h_raw, h_mean, h_win, h_span, h_sust) = self.sustained_cluster_evidence(half_bpm);
+            if h_raw > 0.0
+                && best_sustained < OCTAVE_DOUBLE_CLEAR_FACTOR * h_sust
+                && !(h_mean < HEARTLAND_MIN_BPM
+                    && track_has_triplet_subdivisions(&self.track_onsets, h_mean))
+            {
+                chosen_bpm = h_mean;
+                chosen_raw = h_raw;
+                chosen_sustained = h_sust;
+                chosen_windows = h_win;
+                chosen_span = h_span;
+                octave_corrected = true;
+            }
+        }
+
+        let family_share = self.octave_family_vote(chosen_bpm) / self.total_votes;
+        let recurring_ok = chosen_windows >= 2
+            && chosen_raw >= BEST_EFFORT_MIN_RECURRING_VOTE
+            && family_share >= BEST_EFFORT_MIN_FAMILY_SHARE;
+        let burst_ok = chosen_raw >= BEST_EFFORT_MIN_SINGLE_BURST_VOTE
+            && family_share >= BEST_EFFORT_MIN_SINGLE_BURST_SHARE;
+
+        if !recurring_ok && !burst_ok {
+            return None;
+        }
+
+        // Honest sub-lock confidence: strictly below MIN_CONFIDENCE (0.55).
+        let strength = (chosen_sustained / (MIN_INITIAL_LOCK_VOTE * 2.0)).clamp(0.0, 1.0);
+        let share_factor = family_share.clamp(0.30, 1.0);
+        let conf_val = (0.15 + 0.39 * strength * share_factor) as f32;
+        let confidence = Confidence::new(conf_val.min(MIN_CONFIDENCE - 0.01));
+
+        Some(TempoReadout::BestEffort(BestEffortEstimate {
+            bpm: chosen_bpm.clamp(MIN_BPM, MAX_BPM),
+            confidence,
+            octave_corrected,
+            recurring_windows: chosen_windows,
+            agreement_span_s: chosen_span,
+        }))
     }
 
     /// Raw estimate from the underlying sliding-window tracker.
@@ -862,6 +1067,9 @@ impl TempoDecision {
     /// Feed one analysis frame into the window tracker and update the
     /// track-level decision.
     pub fn push(&mut self, frame: &AnalysisFrame) {
+        if self.first_frame_at.is_none() {
+            self.first_frame_at = Some(frame.at);
+        }
         let dt = match self.last_frame_at {
             Some(prev) if frame.at > prev => (frame.at - prev).min(MAX_FRAME_DT),
             Some(_) => DEFAULT_FRAME_DT,
@@ -893,6 +1101,7 @@ impl TempoDecision {
 
         let vote_weight = f64::from(est.confidence.score()) * dt;
         self.deposit_vote(est.bpm, vote_weight);
+        self.record_agreement_observation(est.bpm, frame.at);
 
         match self.locked {
             None => self.try_initial_lock(est),
@@ -903,12 +1112,74 @@ impl TempoDecision {
     /// Reset all window and track-level state (new track).
     pub fn reset(&mut self) {
         self.tracker.reset();
+        self.first_frame_at = None;
         self.last_frame_at = None;
         self.votes = [0.0; HIST_BINS];
         self.total_votes = 0.0;
+        self.seen_buckets = [0; HIST_BINS];
+        self.first_seen_at = [f32::NAN; HIST_BINS];
+        self.last_seen_at = [f32::NAN; HIST_BINS];
         self.track_onsets.clear();
         self.locked = None;
         self.challenger = None;
+    }
+
+    fn record_agreement_observation(&mut self, bpm: f64, at: Seconds) {
+        let bin = ((bpm.clamp(MIN_BPM, MAX_BPM) - MIN_BPM) / HIST_STEP_BPM).round() as usize;
+        let bin = bin.min(HIST_BINS - 1);
+        let origin = self.first_frame_at.unwrap_or(at);
+        let elapsed = (at - origin).max(0.0);
+        let bucket = ((elapsed / AGREEMENT_BUCKET_SECONDS).floor() as u32).min(63);
+        self.seen_buckets[bin] |= 1_u64 << bucket;
+        let at_f32 = at as f32;
+        if self.first_seen_at[bin].is_nan() || at_f32 < self.first_seen_at[bin] {
+            self.first_seen_at[bin] = at_f32;
+        }
+        if self.last_seen_at[bin].is_nan() || at_f32 > self.last_seen_at[bin] {
+            self.last_seen_at[bin] = at_f32;
+        }
+    }
+
+    /// Compute `(raw_vote, mean_bpm, recurring_windows, span_s, sustained_score)`
+    /// for the cluster within `±VOTE_CLUSTER_RADIUS_BPM` of `center_bpm`.
+    fn sustained_cluster_evidence(&self, center_bpm: f64) -> (f64, f64, u32, Seconds, f64) {
+        let (raw_vote, mean_bpm) = self.cluster_vote(center_bpm);
+        if raw_vote <= 0.0 || !(MIN_BPM..=MAX_BPM).contains(&center_bpm) {
+            return (0.0, center_bpm, 0, 0.0, 0.0);
+        }
+        let lo = ((center_bpm - VOTE_CLUSTER_RADIUS_BPM - MIN_BPM) / HIST_STEP_BPM)
+            .floor()
+            .max(0.0) as usize;
+        let hi = ((center_bpm + VOTE_CLUSTER_RADIUS_BPM - MIN_BPM) / HIST_STEP_BPM)
+            .ceil()
+            .min((HIST_BINS - 1) as f64) as usize;
+
+        let mut mask = 0_u64;
+        let mut min_first = f64::INFINITY;
+        let mut max_last = f64::NEG_INFINITY;
+        for idx in lo..=hi {
+            mask |= self.seen_buckets[idx];
+            let f = self.first_seen_at[idx];
+            if !f.is_nan() {
+                min_first = min_first.min(f64::from(f));
+            }
+            let l = self.last_seen_at[idx];
+            if !l.is_nan() {
+                max_last = max_last.max(f64::from(l));
+            }
+        }
+        let recurring_windows = mask.count_ones();
+        let span_s = if min_first.is_finite() && max_last.is_finite() && max_last >= min_first {
+            max_last - min_first
+        } else {
+            0.0
+        };
+        let extra_windows = (recurring_windows.saturating_sub(1) as f64)
+            .min(SUSTAINED_RECURRENCE_MAX_EXTRA);
+        let recurrence_mult = 1.0 + SUSTAINED_RECURRENCE_STEP * extra_windows;
+        let span_mult = 1.0 + SUSTAINED_SPAN_STEP_PER_10S * (span_s / 10.0).min(SUSTAINED_SPAN_MAX_UNITS);
+        let sustained_score = raw_vote * recurrence_mult * span_mult;
+        (raw_vote, mean_bpm, recurring_windows, span_s, sustained_score)
     }
 
     fn deposit_vote(&mut self, bpm: f64, weight: f64) {
@@ -1736,5 +2007,102 @@ mod tests {
             "diffuse rubato votes must abstain, got {:?}",
             decision.current()
         );
+    }
+
+    #[test]
+    fn starved_recurring_agreement_strict_abstains_and_best_effort_answers() {
+        let mut decision = TempoDecision::new();
+        decision.first_frame_at = Some(0.0);
+        // Starved-but-true case (mirrors hiphop.00000: right period recurring
+        // in short bursts across the track, total vote = 1.05 < MIN_INITIAL_LOCK_VOTE = 1.65).
+        for &(t, bpm) in &[(2.5, 119.1), (10.5, 119.3), (20.5, 119.0)] {
+            decision.deposit_vote(bpm, 0.35);
+            decision.record_agreement_observation(bpm, t);
+        }
+        decision.try_initial_lock(TempoEstimate {
+            bpm: 119.1,
+            confidence: Confidence::new(0.65),
+            octave_corrected: false,
+        });
+
+        // Strict path MUST abstain.
+        assert!(decision.current().is_none());
+
+        // Best-effort readout answers with explicit unlocked BestEffort variant.
+        let readout = decision
+            .best_effort()
+            .expect("recurring starved candidate must answer in best_effort");
+        assert!(!readout.is_locked());
+        assert!(readout.locked().is_none());
+        assert!(
+            (readout.bpm() - 119.1).abs() < 1.0,
+            "expected ~119.1 BPM, got {:.2}",
+            readout.bpm()
+        );
+        assert!(readout.confidence().score() < MIN_CONFIDENCE);
+        match readout {
+            TempoReadout::BestEffort(be) => {
+                assert!(be.recurring_windows >= 3);
+                assert!(be.agreement_span_s >= 17.0);
+            }
+            TempoReadout::Locked(_) => panic!("must not be representable as Locked"),
+        }
+    }
+
+    #[test]
+    fn scattered_unrelated_windows_refused_by_best_effort() {
+        let mut decision = TempoDecision::new();
+        decision.first_frame_at = Some(0.0);
+        // Five unrelated one-off windows scattered across the track: each
+        // cluster has only 1 window and 20% share -> best_effort must refuse.
+        for &(t, bpm) in &[
+            (2.0, 74.0),
+            (6.0, 91.0),
+            (12.0, 113.0),
+            (18.0, 136.0),
+            (24.0, 158.0),
+        ] {
+            decision.deposit_vote(bpm, 0.30);
+            decision.record_agreement_observation(bpm, t);
+        }
+        assert!(decision.current().is_none());
+        assert!(
+            decision.best_effort().is_none(),
+            "scattered one-off windows must be refused, got {:?}",
+            decision.best_effort()
+        );
+    }
+
+    #[test]
+    fn sustained_recurrence_outscores_isolated_burst_and_locked_readout_labels_locked() {
+        let mut decision = TempoDecision::new();
+        decision.first_frame_at = Some(0.0);
+        // One-off early fluke at 142 BPM (0.65 conf*s in a single 2s bucket)
+        decision.deposit_vote(142.0, 0.65);
+        decision.record_agreement_observation(142.0, 1.0);
+        // Recurring true period at 100 BPM across 4 distinct windows spanning 22s (0.52 raw)
+        for &t in &[2.5, 8.5, 16.5, 24.5] {
+            decision.deposit_vote(100.0, 0.13);
+            decision.record_agreement_observation(100.0, t);
+        }
+        assert!(decision.current().is_none());
+        let be = decision.best_effort().expect("recurring 100 BPM should win");
+        assert!(!be.is_locked());
+        assert!(
+            (be.bpm() - 100.0).abs() < 1.5,
+            "recurring 100 BPM must outscore isolated 142 BPM fluke, got {:.2}",
+            be.bpm()
+        );
+
+        // Once strictly locked, best_effort() returns TempoReadout::Locked.
+        let lock_est = TempoEstimate {
+            bpm: 100.0,
+            confidence: Confidence::new(0.80),
+            octave_corrected: false,
+        };
+        decision.locked = Some(lock_est);
+        let locked_ro = decision.best_effort().expect("locked readout");
+        assert!(locked_ro.is_locked());
+        assert_eq!(locked_ro.locked(), Some(lock_est));
     }
 }

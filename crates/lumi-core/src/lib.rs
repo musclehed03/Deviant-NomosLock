@@ -44,7 +44,7 @@ pub use modulation::{
     EnvelopeFollower, LfoWaveform, ModCaps, ModOutput, ModRoute, ModSignal, ModSource,
     ModulationBus, MusicalLfo, MusicalRate, ParamId, Polarity, SignalKind,
 };
-pub use onset_tempo::{OnsetTempoTracker, TempoDecision};
+pub use onset_tempo::{BestEffortEstimate, OnsetTempoTracker, TempoDecision, TempoReadout};
 pub use spectrum::{
     BandDef, EqCurve, OriginClass, QualityReport, SpectrumAnalyzer, SpectrumReading,
     UpgradeVerification,

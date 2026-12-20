@@ -51,6 +51,7 @@ cargo build --release --example tempo_decision
 
 # 4. Run all three systems sequentially (uncontended per-track timings)
 python3 tools/benchmark/run_lumi.py --workers 8
+python3 tools/benchmark/run_lumi.py --workers 8 --best-effort
 ~/lumi-venv/bin/python3 tools/benchmark/run_aubio.py --workers 8
 ~/lumi-venv/bin/python3 tools/benchmark/run_librosa.py --workers 6
 
@@ -75,10 +76,14 @@ Spot-rerun determinism check: re-running 25 tracks sampled across the manifest v
 
 | System | Scoring Scope | Scorable | Answered | Abstained | Acc1 (±4%) | Acc2 (±4% octave/3x) | MAPE (answered) | Median APE | Mean Runtime/Track |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Lumi (`tempo_decision`) | **All scorable (abstentions = miss)** | 998 | 753 | 245 | **49.60%** (495/998) | **64.33%** (642/998) | — | — | 0.254s |
-| Lumi (`tempo_decision`) | **Answered only (excl. abstentions)** | 998 | 753 | 245 | **65.74%** (495/753) | **85.26%** (642/753) | 18.56% | 0.55% | 0.254s |
+| Lumi (`tempo_decision` strict) | **All scorable (abstentions = miss)** | 998 | 753 | 245 | **49.60%** (495/998) | **64.33%** (642/998) | — | — | 0.254s |
+| Lumi (`tempo_decision` strict) | **Answered only (excl. abstentions)** | 998 | 753 | 245 | **65.74%** (495/753) | **85.26%** (642/753) | 18.56% | 0.55% | 0.254s |
+| Lumi (`tempo_decision --best-effort`) | **All scorable (abstentions = miss)** | 998 | 885 | 113 | **53.61%** (535/998) | **70.54%** (704/998) | — | — | 0.270s |
+| Lumi (`tempo_decision --best-effort`) | **Answered only (excl. abstentions)** | 998 | 885 | 113 | **60.45%** (535/885) | **79.55%** (704/885) | 20.83% | 0.81% | 0.270s |
 | librosa 1.0.1 | All scorable (no abstentions) | 998 | 998 | 0 | **65.83%** (657/998) | **83.97%** (838/998) | 23.27% | 1.81% | 0.107s |
 | aubio 0.4.9 | All scorable (no abstentions) | 998 | 998 | 0 | **63.83%** (637/998) | **82.06%** (819/998) | 26.11% | 1.73% | 0.111s |
+
+*(Best-effort note: `tempo_decision --best-effort` keeps the strict lock path byte-for-byte identical — 1,000/1,000 rows unchanged vs. `gtzan_lumi.csv` — and emits the sustained-agreement `TempoReadout::BestEffort` candidate on 132 of the 245 strict abstentions while continuing to refuse 113 silent/scattered tracks. On those 132 newly answered tracks, best-effort scores 40 Acc1 hits and 62 Acc2 hits, lifting all-tracks Acc1 from 49.60% → 53.61% and Acc2 from 64.33% → 70.54% while trading answered-only precision from 65.74%/85.26% to 60.45%/79.55%.)*
 
 *(Note on runtime: Lumi's `0.254s` mean includes spawning a fresh `./target/release/examples/tempo_decision` OS process and decoding a 44.1 kHz WAV per track across 8 workers; `librosa` and `aubio` run inside persistent Python worker processes with numba JIT warmed up prior to timing. Wall time for 1,000 tracks was 31.8 s for Lumi, 14.0 s for aubio, and 20.1 s for librosa.)*
 

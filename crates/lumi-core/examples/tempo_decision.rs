@@ -2,7 +2,9 @@
 //! 16-bit PCM WAV file plays and prints median locked BPM, coverage, and
 //! first-lock time in the same format as `examples/tempo_scan.rs`.
 //!
-//! Usage: `cargo run --example tempo_decision -- path/to/file.wav`
+//! Usage:
+//!   `cargo run --example tempo_decision -- path/to/file.wav`
+//!   `cargo run --example tempo_decision -- --best-effort path/to/file.wav`
 
 use std::env;
 use std::fs;
@@ -12,7 +14,7 @@ use std::process;
 use lumi_core::analyzer::Analyzer;
 use lumi_core::band_analyzer::BandAnalyzer;
 use lumi_core::input::PcmBlock;
-use lumi_core::onset_tempo::TempoDecision;
+use lumi_core::onset_tempo::{TempoDecision, TempoReadout};
 
 const BLOCK_FRAMES: usize = 1024;
 
@@ -48,8 +50,21 @@ fn read_wav_pcm16(path: &Path) -> Result<(u32, u16, Vec<f32>), String> {
 }
 
 fn main() {
-    let Some(arg) = env::args().nth(1) else {
-        eprintln!("Usage: tempo_decision <path/to/audio.wav>");
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut best_effort_mode = false;
+    let mut wav_arg: Option<String> = None;
+    for a in args {
+        if a == "--best-effort" {
+            best_effort_mode = true;
+        } else if wav_arg.is_none() {
+            wav_arg = Some(a);
+        } else {
+            eprintln!("Usage: tempo_decision [--best-effort] <path/to/audio.wav>");
+            process::exit(2);
+        }
+    }
+    let Some(arg) = wav_arg else {
+        eprintln!("Usage: tempo_decision [--best-effort] <path/to/audio.wav>");
         process::exit(2);
     };
     let path = Path::new(&arg);
@@ -91,6 +106,21 @@ fn main() {
 
     let total_s = samples.len() as f64 / f64::from(sample_rate) / ch as f64;
     if locks.is_empty() {
+        if best_effort_mode {
+            if let Some(TempoReadout::BestEffort(be)) = decision.best_effort() {
+                println!(
+                    "{}: best-effort {:.2} BPM | conf {:.2} | windows {} | span {:.1}s | NO STRICT LOCK ({:.0}s, {} polls)",
+                    path.display(),
+                    be.bpm,
+                    be.confidence.score(),
+                    be.recurring_windows,
+                    be.agreement_span_s,
+                    total_s,
+                    polls
+                );
+                return;
+            }
+        }
         println!(
             "{}: NO LOCK at any point ({:.0}s, {} polls)",
             path.display(),

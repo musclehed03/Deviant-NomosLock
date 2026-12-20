@@ -26,10 +26,14 @@ from typing import Dict, List, Optional, Set, Tuple
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MANIFEST = REPO_ROOT / "tools" / "benchmark" / "data" / "manifest.csv"
 DEFAULT_OUTPUT = REPO_ROOT / "tools" / "benchmark" / "results" / "gtzan_lumi.csv"
+DEFAULT_BEST_EFFORT_OUTPUT = (
+    REPO_ROOT / "tools" / "benchmark" / "results" / "gtzan_lumi_best_effort.csv"
+)
 DEFAULT_BINARY = REPO_ROOT / "target" / "release" / "examples" / "tempo_decision"
 
 FIELDNAMES = ["file", "genre", "stated_bpm", "estimated_bpm", "status", "runtime_s"]
 LOCKED_RE = re.compile(r"median locked ([0-9]+(?:\.[0-9]+)?) BPM")
+BEST_EFFORT_RE = re.compile(r"best-effort ([0-9]+(?:\.[0-9]+)?) BPM")
 NO_LOCK_RE = re.compile(r"NO LOCK at any point")
 
 
@@ -45,7 +49,7 @@ def load_completed(output_path: Path) -> Set[str]:
     return completed
 
 
-def eval_track(binary: str, rec: Dict[str, str]) -> Dict[str, str]:
+def eval_track(binary: str, rec: Dict[str, str], best_effort: bool = False) -> Dict[str, str]:
     file_id = rec["file"]
     genre = rec["genre"]
     stated_bpm = rec["stated_bpm"]
@@ -62,8 +66,9 @@ def eval_track(binary: str, rec: Dict[str, str]) -> Dict[str, str]:
             "runtime_s": "0.0000",
         }
 
+    cmd = [binary, "--best-effort", wav_path] if best_effort else [binary, wav_path]
     t0 = time.perf_counter()
-    res = subprocess.run([binary, wav_path], capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
     dt = time.perf_counter() - t0
 
     if res.returncode != 0:
@@ -87,6 +92,17 @@ def eval_track(binary: str, rec: Dict[str, str]) -> Dict[str, str]:
             "status": "locked",
             "runtime_s": f"{dt:.4f}",
         }
+    if best_effort:
+        m_be = BEST_EFFORT_RE.search(stdout)
+        if m_be:
+            return {
+                "file": file_id,
+                "genre": genre,
+                "stated_bpm": stated_bpm,
+                "estimated_bpm": f"{float(m_be.group(1)):.4f}",
+                "status": "locked",
+                "runtime_s": f"{dt:.4f}",
+            }
     if NO_LOCK_RE.search(stdout):
         return {
             "file": file_id,
@@ -110,11 +126,19 @@ def eval_track(binary: str, rec: Dict[str, str]) -> Dict[str, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Lumi tempo_decision on GTZAN manifest.")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 4))
+    parser.add_argument(
+        "--best-effort",
+        action="store_true",
+        help="Enable tempo_decision --best-effort readout when strict abstains.",
+    )
     parser.add_argument("--tracks", nargs="*", help="Optional subset of manifest `file` IDs to run.")
     args = parser.parse_args()
+
+    if args.output is None:
+        args.output = DEFAULT_BEST_EFFORT_OUTPUT if args.best_effort else DEFAULT_OUTPUT
 
     if not args.binary.exists():
         print(f"ERROR: Lumi binary not found: {args.binary}", file=sys.stderr)
@@ -165,7 +189,7 @@ def main() -> int:
                 rec = next(it, None)
                 if rec is None:
                     break
-                queue.append(pool.submit(eval_track, binary_str, rec))
+                queue.append(pool.submit(eval_track, binary_str, rec, args.best_effort))
 
             while queue:
                 fut = queue.popleft()
@@ -181,7 +205,7 @@ def main() -> int:
                     )
                 nxt = next(it, None)
                 if nxt is not None:
-                    queue.append(pool.submit(eval_track, binary_str, nxt))
+                    queue.append(pool.submit(eval_track, binary_str, nxt, args.best_effort))
 
     print(f"[lumi] Finished {done_count} tracks -> {args.output}")
     return 0
