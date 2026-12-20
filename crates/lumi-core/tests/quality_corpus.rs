@@ -107,7 +107,7 @@ fn quality_corpus_scorecard() {
         ("mp3_64.wav", OriginClass::Mp3128OrBelow),
         ("upsampled_44k_to_96k.wav", OriginClass::Lossless),
         ("genuine_96k.wav", OriginClass::Lossless),
-        ("lowpass_12k_fake_hires.wav", OriginClass::Mp3128OrBelow),
+        ("lowpass_12k_fake_hires.wav", OriginClass::BandLimited),
         ("quiet_minus20db.wav", OriginClass::Lossless),
         ("clipped_master.wav", OriginClass::Lossless),
     ];
@@ -182,16 +182,28 @@ fn quality_corpus_scorecard() {
     assert!((14_000..=16_200).contains(&m96.spectral_ceiling_hz));
     assert!((9_500..=12_500).contains(&m64.spectral_ceiling_hz));
 
-    // Lowpassed-at-12k fake hi-res
+    // Lowpassed-at-12k lossless file: band-limited fact, NOT a lossy accusation!
     assert!(
         (11_000..=13_000).contains(&lp12.spectral_ceiling_hz),
         "lowpass 12k ceiling {} not ~12 kHz",
         lp12.spectral_ceiling_hz
     );
     assert_eq!(lp12.sample_rate, 96_000);
-    assert_eq!(lp12.content_rate, 44_100);
-    assert!(lp12.lossy_origin);
-    assert_eq!(lp12.origin_class, OriginClass::Mp3128OrBelow);
+    assert!(
+        lp12.content_rate <= 32_000,
+        "lowpass 12.2 kHz file must report content_rate <= 32,000, got {}",
+        lp12.content_rate
+    );
+    assert!(
+        !lp12.lossy_origin,
+        "band-limited lossless file must NOT set lossy_origin=true (got {:?})",
+        lp12.origin_class
+    );
+    assert_eq!(
+        lp12.origin_class,
+        OriginClass::BandLimited,
+        "band-limited lossless file must classify as BandLimited"
+    );
 
     // 2. Upsampled 44.1 -> 96 kHz vs genuine 96 kHz
     assert_eq!(up96.sample_rate, 96_000);
@@ -210,7 +222,8 @@ fn quality_corpus_scorecard() {
     assert!(gen96.spectral_ceiling_hz >= 30_000);
     assert_eq!(gen96.content_rate, 96_000);
 
-    // 3. Lossy-origin exact classification on Lossless + 320 / 192 / 128 rungs
+    // 3. Lossy-origin exact classification on Lossless + ALL FIVE MP3 rungs
+    //    (the corroboration gate must still accuse every genuine MP3 rung).
     assert_eq!(master.origin_class, OriginClass::Lossless);
     assert!(!master.lossy_origin);
     assert!(master.confidence.meets(0.75));
@@ -226,6 +239,16 @@ fn quality_corpus_scorecard() {
     assert_eq!(m128.origin_class, OriginClass::Mp3128OrBelow);
     assert!(m128.lossy_origin);
     assert!(m128.confidence.meets(0.70));
+
+    assert_eq!(m96.origin_class, OriginClass::Mp3128OrBelow);
+    assert!(m96.lossy_origin);
+    assert!(m96.confidence.meets(0.70));
+    assert!(m96.content_rate <= 32_000);
+
+    assert_eq!(m64.origin_class, OriginClass::Mp3128OrBelow);
+    assert!(m64.lossy_origin);
+    assert!(m64.confidence.meets(0.70));
+    assert!(m64.content_rate <= 24_000);
 
     // 4. Loudness (-20 dB quiet vs master) and dynamics (clipped vs master)
     let lufs_diff = master.loudness_lufs - quiet.loudness_lufs;

@@ -1575,11 +1575,11 @@ def generate_quality_corpus(out_dir):
             "file": lp12_name,
             "kind": "lowpass_fake_hires",
             "container_rate": 96000,
-            "expected_content_rate": 44100,
-            "true_origin": "mp3_128_or_below",
+            "expected_content_rate": 32000,
+            "true_origin": "band_limited",
             "min_ceiling_hz": 11000,
             "max_ceiling_hz": 13000,
-            "notes": "Brickwall 12 kHz lowpass saved at 96 kHz; must read ~12 kHz ceiling and never classify as lossless.",
+            "notes": "Lossless 12 kHz lowpass saved at 96 kHz; must read ~12 kHz ceiling, content_rate <= 32 kHz, and BandLimited (lossy_origin=false).",
         }
     )
     print("wrote quality:", lp12_name)

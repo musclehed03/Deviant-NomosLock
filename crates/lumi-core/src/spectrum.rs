@@ -86,6 +86,32 @@ const FINE_SLICES: usize = 256;
 const FINE_HIST_BINS: usize = 61;
 const FINE_HIST_STEP_DB: f32 = 2.0;
 
+// Short-window (~21–23 ms, matching one MP3 granule/frame) STFT buffers for
+// independent lossy-artifact corroboration:
+//   - N = 1024 for sr <= 48 kHz (~43–47 Hz/bin, 0..Nyquist fits in 512 bins)
+//   - N = 2048 for sr >  48 kHz (~47 Hz/bin, 0..24 kHz fits in first 512 bins)
+// Retaining the last 128 active hops at 1 dB resolution (i8) uses fixed 64 KB.
+const SHORT_FFT_MAX: usize = 2048;
+const SHORT_STORED_BINS: usize = 512;
+const SHORT_MAX_HOPS: usize = 128;
+
+// Lossy corroboration thresholds (measured against corpus-quality + adversarial
+// linear lowpass filters; see `detect_lossy_corroboration` doc comments):
+//   1. Passband MDCT spectral-hole / frame-dropout thresholds:
+//      Lossless baseline (even -110 dB brickwall FIR): hole ~0.010, drop ~0.022.
+//      MP3 128/96/64 kbps: hole 0.063–0.171, drop 0.128–0.680.
+const CORR_HOLE_DEPTH_DB: f32 = 18.0;
+const CORR_DROP_DEPTH_DB: f32 = 25.0;
+const CORR_MIN_HOLE_RATE: f32 = 0.032;
+const CORR_MIN_DROP_RATE: f32 = 0.075;
+//   2. Hard-zeroed transform-domain stopband quantization floor thresholds:
+//      Linear lossless lowpass filters (FIR/Butterworth/resampler) retain
+//      correlated passband leakage in the stopband (corr ~0.89–0.97, std ~2.8–5.1 dB).
+//      MP3 encoders hard-zero MDCT bins above the cutoff (`rzero`), leaving a
+//      flat, signal-independent PCM rounding floor (corr ~0.03–0.17, std ~0.9–1.5 dB).
+const CORR_MAX_ZEROED_STOP_CORR: f32 = 0.35;
+const CORR_MAX_ZEROED_STOP_STD_DB: f32 = 2.2;
+
 // Short-term loudness / dynamics histogram (-120..=0 dBFS, 0.5 dB bins).
 const LEVEL_HIST_BINS: usize = 241;
 
@@ -178,31 +204,39 @@ pub fn auto_eq_target_db() -> [f32; EQ_BANDS] {
     AUTO_EQ_TARGET_CURVE_DB
 }
 
-/// Estimated source encoding class inferred from spectral ceiling and brickwall
-/// shelf shape.
+/// Estimated source encoding class inferred from spectral ceiling, shelf
+/// shape, and independent lossy-codec corroboration.
 ///
-/// Ordering reflects provenance quality from lowest to highest (`Unknown` is an
-/// explicit abstention and is never an over-claim).
+/// A spectral ceiling alone never triggers a lossy accusation:
+/// - A steep low ceiling **with** independent lossy-artifact corroboration
+///   classifies into `Mp3320` / `Mp3192` / `Mp3128OrBelow` (`lossy_origin = true`).
+/// - A steep low ceiling **without** lossy corroboration classifies as
+///   [`OriginClass::BandLimited`] (`lossy_origin = false`) — "limited" is a
+///   measured fact, not an accusation of lossy transcoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OriginClass {
-    /// Abstention: insufficient evidence or ambiguous natural roll-off.
+    /// Abstention: insufficient evidence or ambiguous gentle acoustic roll-off.
     Unknown,
-    /// Lossy lowpass at or below ~128 kbps MP3 class (ceiling <= ~17.4 kHz).
+    /// Clear spectral ceiling / band-limiting detected without independent
+    /// lossy-codec corroboration (e.g. lossless audio passed through a linear
+    /// lowpass filter or band-limited master). `lossy_origin` is `false`.
+    BandLimited,
+    /// Corroborated lossy lowpass at or below ~128 kbps MP3 class (ceiling <= ~17.4 kHz).
     Mp3128OrBelow,
-    /// Lossy lowpass in ~192 kbps MP3 class (~17.4–19.5 kHz).
+    /// Corroborated lossy lowpass in ~192 kbps MP3 class (~17.4–19.5 kHz).
     Mp3192,
-    /// High-bitrate lossy cutoff in ~320 kbps MP3 class (~19.5–20.9 kHz).
+    /// Corroborated high-bitrate lossy cutoff in ~320 kbps MP3 class (~19.5–20.9 kHz).
     Mp3320,
     /// Full-bandwidth content with no codec brickwall below 20.9 kHz.
     Lossless,
 }
 
 impl OriginClass {
-    /// Numeric provenance rank (`None` for `Unknown`), useful for asserting
-    /// that a classifier never over-claims above true provenance.
+    /// Numeric provenance rank (`None` for `Unknown` and `BandLimited`), useful
+    /// for asserting that a classifier never over-claims above true provenance.
     pub fn quality_rank(self) -> Option<u8> {
         match self {
-            OriginClass::Unknown => None,
+            OriginClass::Unknown | OriginClass::BandLimited => None,
             OriginClass::Mp3128OrBelow => Some(1),
             OriginClass::Mp3192 => Some(2),
             OriginClass::Mp3320 => Some(3),
@@ -210,7 +244,7 @@ impl OriginClass {
         }
     }
 
-    /// True when this class specifically indicates lossy origin.
+    /// True when this class specifically indicates corroborated lossy origin.
     pub fn is_lossy(self) -> bool {
         matches!(
             self,
@@ -419,6 +453,16 @@ pub struct SpectrumAnalyzer {
     // Track-level 200 Hz fine-grid percentile histograms for ceiling/shelf.
     fine_hist: Box<[[u32; FINE_HIST_BINS]; FINE_SLICES]>,
 
+    // Short-window (~21–23 ms) STFT buffers and compact 128-hop x 512-bin
+    // history for independent lossy-artifact corroboration.
+    short_re: Box<[f32; SHORT_FFT_MAX]>,
+    short_im: Box<[f32; SHORT_FFT_MAX]>,
+    short_hann_1024: Box<[f32; 1024]>,
+    short_hann_2048: Box<[f32; 2048]>,
+    short_hop_db: Box<[[i8; SHORT_STORED_BINS]; SHORT_MAX_HOPS]>,
+    short_hop_write: usize,
+    short_hop_count: usize,
+
     // Per-channel BS.1770-4 K-weighting state (up to 2 stereo channels; extra
     // channels folded cleanly).
     k_shelf: [Biquad; 2],
@@ -457,6 +501,14 @@ impl SpectrumAnalyzer {
             *w = val;
             power_sum += f64::from(val) * f64::from(val);
         }
+        let mut short_hann_1024 = Box::new([0.0_f32; 1024]);
+        for (i, w) in short_hann_1024.iter_mut().enumerate() {
+            *w = 0.5 * (1.0 - (TAU * i as f32 / 1024.0).cos());
+        }
+        let mut short_hann_2048 = Box::new([0.0_f32; 2048]);
+        for (i, w) in short_hann_2048.iter_mut().enumerate() {
+            *w = 0.5 * (1.0 - (TAU * i as f32 / 2048.0).cos());
+        }
         Self {
             sample_rate: 0,
             channels: 0,
@@ -473,6 +525,13 @@ impl SpectrumAnalyzer {
             band_hist: Box::new([[0_u32; BAND_HIST_BINS]; EQ_BANDS]),
             active_hops: 0,
             fine_hist: Box::new([[0_u32; FINE_HIST_BINS]; FINE_SLICES]),
+            short_re: Box::new([0.0; SHORT_FFT_MAX]),
+            short_im: Box::new([0.0; SHORT_FFT_MAX]),
+            short_hann_1024,
+            short_hann_2048,
+            short_hop_db: Box::new([[-120_i8; SHORT_STORED_BINS]; SHORT_MAX_HOPS]),
+            short_hop_write: 0,
+            short_hop_count: 0,
             k_shelf: [Biquad::identity(); 2],
             k_hp: [Biquad::identity(); 2],
             sub_block_samples: 4410,
@@ -507,6 +566,11 @@ impl SpectrumAnalyzer {
         for row in self.fine_hist.iter_mut() {
             row.fill(0);
         }
+        for row in self.short_hop_db.iter_mut() {
+            row.fill(-120);
+        }
+        self.short_hop_write = 0;
+        self.short_hop_count = 0;
         for b in &mut self.k_shelf {
             b.reset();
         }
@@ -747,6 +811,10 @@ impl SpectrumAnalyzer {
                 let hbin = db_to_hist_bin(db, FINE_HIST_BINS, FINE_HIST_STEP_DB);
                 self.fine_hist[s][hbin] = self.fine_hist[s][hbin].saturating_add(1);
             }
+
+            // Short-window (~21–23 ms) FFT on the trailing segment of fft_ring
+            // for frame-resolved lossy-artifact corroboration.
+            self.record_short_hop();
         }
 
         self.last_reading = Some(SpectrumReading {
@@ -997,12 +1065,15 @@ impl SpectrumAnalyzer {
             ref_db,
         );
 
-        // Classify source origin with strict anti-over-claim discipline.
+        // Classify source origin with strict corroboration discipline:
+        // ceiling alone may report `BandLimited` (fact), never `Mp3*` (accusation).
+        let corroboration = self.detect_lossy_corroboration(spectral_ceiling_hz);
         let (origin_class, confidence) = classify_origin(
             self.sample_rate,
             spectral_ceiling_hz,
             shelf_drop_db,
             dead_above_db,
+            corroboration,
             self.active_hops,
         );
 
@@ -1019,6 +1090,209 @@ impl SpectrumAnalyzer {
             bands_db,
             upgrade_verified: false,
             confidence,
+        }
+    }
+
+    /// Compute a short-window (~21–23 ms) FFT on the trailing segment of
+    /// `fft_ring` and record the first `SHORT_STORED_BINS` (512) bin magnitudes
+    /// (1 dB quantized `i8`) for independent lossy-artifact corroboration.
+    fn record_short_hop(&mut self) {
+        let short_n = if self.sample_rate > 48_000 { 2048 } else { 1024 };
+        let start_offset = FFT_SIZE - short_n;
+        if short_n == 2048 {
+            for i in 0..2048 {
+                let idx = (self.fft_write + start_offset + i) % FFT_SIZE;
+                self.short_re[i] = self.fft_ring[idx] * self.short_hann_2048[i];
+                self.short_im[i] = 0.0;
+            }
+        } else {
+            for i in 0..1024 {
+                let idx = (self.fft_write + start_offset + i) % FFT_SIZE;
+                self.short_re[i] = self.fft_ring[idx] * self.short_hann_1024[i];
+                self.short_im[i] = 0.0;
+            }
+        }
+        fft_in_place(&mut self.short_re[..short_n], &mut self.short_im[..short_n]);
+
+        // Store 20 * log10(|X[k]| / short_n) clamped to [-120, 0] dB as i8.
+        let inv_n = 1.0_f64 / short_n as f64;
+        let row = &mut self.short_hop_db[self.short_hop_write];
+        for (k, slot) in row.iter_mut().enumerate() {
+            let re = f64::from(self.short_re[k]) * inv_n;
+            let im = f64::from(self.short_im[k]) * inv_n;
+            let p = re * re + im * im;
+            let db = if p <= 1e-12 {
+                -120.0
+            } else {
+                (10.0 * p.log10()).clamp(-120.0, 0.0)
+            };
+            *slot = db.round() as i8;
+        }
+        self.short_hop_write = (self.short_hop_write + 1) % SHORT_MAX_HOPS;
+        if self.short_hop_count < SHORT_MAX_HOPS {
+            self.short_hop_count += 1;
+        }
+    }
+
+    /// Measure independent lossy-codec artifacts from the ~21–23 ms short-STFT
+    /// history, separate from the spectral ceiling itself.
+    ///
+    /// ## What this detects
+    /// 1. **Passband MDCT spectral holes & frame dropouts**: in MPEG-1 Layer III
+    ///    and similar transform codecs, psychoacoustic masking zeroes out
+    ///    individual high-frequency MDCT bins/scalefactor bands on a
+    ///    frame-by-frame basis, raising the fraction of upper-passband bins
+    ///    dropping `>= 18 dB` below the frame's band median (or `>= 25 dB` below
+    ///    their own track P90) far above lossless baselines (clearly fires on
+    ///    128 / 96 / 64 kbps MP3, even against a `-110 dB` brickwall FIR filter).
+    /// 2. **Hard-zeroed transform-domain stopband floor**: linear lossless
+    ///    lowpass filters (FIR, IIR/Butterworth, analog roll-off, resamplers)
+    ///    attenuate stopband energy proportionally, so stopband level tracks
+    ///    passband dynamics frame-by-frame (`corr ~0.89–0.97`, `std >= 2.8 dB`).
+    ///    MP3 encoders hard-zero MDCT coefficients above the cutoff (`rzero`),
+    ///    leaving only a flat, signal-independent synthesis/PCM rounding floor
+    ///    (`corr < 0.35`, `std < 2.2 dB`; fires cleanly on 320 / 192 / 128 / 96 kbps).
+    ///
+    /// ## What this cannot detect (documented honest limitations)
+    /// - A lossless file passed through an artificial `>= 100 dB` digital
+    ///   brickwall FIR filter and truncated to 16-bit PCM pushes the filter
+    ///   stopband completely below `-96 dBFS` 16-bit quantization noise, which
+    ///   can mimic a hard-zeroed stopband floor (Signal 2).
+    /// - A lossy file transcoded above 20.9 kHz or re-dithered with loud
+    ///   passband-correlated shaped noise above the cutoff may fail to trigger
+    ///   corroboration and will conservatively report `BandLimited` or `Unknown`.
+    fn detect_lossy_corroboration(&self, spectral_ceiling_hz: u32) -> LossyCorroboration {
+        let n_hops = self.short_hop_count;
+        if n_hops < 8 || self.sample_rate == 0 || spectral_ceiling_hz < 5_000 {
+            return LossyCorroboration::default();
+        }
+        let short_n = if self.sample_rate > 48_000 { 2048 } else { 1024 };
+        let df = self.sample_rate as f32 / short_n as f32;
+        let ceil = spectral_ceiling_hz as f32;
+
+        // 1. Passband MDCT spectral-hole & frame-dropout density in
+        //    [max(4000, ceil - 2500), ceil - 300] Hz.
+        let edge_lo_hz = (ceil - 2_500.0).max(4_000.0);
+        let edge_hi_hz = (ceil - 300.0).max(edge_lo_hz + 400.0);
+        let e_lo = ((edge_lo_hz / df).floor() as usize).clamp(1, SHORT_STORED_BINS - 1);
+        let e_hi = ((edge_hi_hz / df).ceil() as usize).clamp(e_lo + 1, SHORT_STORED_BINS);
+        let e_bins = e_hi - e_lo;
+
+        let mut hole_hits = 0_usize;
+        let mut drop_hits = 0_usize;
+        let mut total_cells = 0_usize;
+
+        // Per-bin P90 across active hops in the edge band.
+        let mut bin_p90 = vec![-120.0_f32; e_bins];
+        let mut col_vals = Vec::with_capacity(n_hops);
+        for (bi, p90_slot) in bin_p90.iter_mut().enumerate() {
+            let k = e_lo + bi;
+            col_vals.clear();
+            for h in 0..n_hops {
+                col_vals.push(f32::from(self.short_hop_db[h][k]));
+            }
+            col_vals.sort_by(|a, b| a.total_cmp(b));
+            let p_idx = ((n_hops as f32 * 0.90).floor() as usize).min(n_hops - 1);
+            *p90_slot = col_vals[p_idx];
+        }
+
+        let mut frame_vals = Vec::with_capacity(e_bins);
+        for h in 0..n_hops {
+            let row = &self.short_hop_db[h];
+            frame_vals.clear();
+            for &v in &row[e_lo..e_hi] {
+                frame_vals.push(f32::from(v));
+            }
+            frame_vals.sort_by(|a, b| a.total_cmp(b));
+            let f_med = frame_vals[e_bins / 2];
+            for (bi, &v_i8) in row[e_lo..e_hi].iter().enumerate() {
+                let v = f32::from(v_i8);
+                total_cells += 1;
+                if v < f_med - CORR_HOLE_DEPTH_DB {
+                    hole_hits += 1;
+                }
+                if v < bin_p90[bi] - CORR_DROP_DEPTH_DB {
+                    drop_hits += 1;
+                }
+            }
+        }
+
+        let hole_rate = if total_cells > 0 {
+            hole_hits as f32 / total_cells as f32
+        } else {
+            0.0
+        };
+        let drop_rate = if total_cells > 0 {
+            drop_hits as f32 / total_cells as f32
+        } else {
+            0.0
+        };
+        let passband_holes = hole_rate >= CORR_MIN_HOLE_RATE || drop_rate >= CORR_MIN_DROP_RATE;
+
+        // 2. Hard-zeroed stopband temporal decorrelation & floor flatness:
+        //    compare passband [max(4000, ceil - 4000), ceil - 600] vs
+        //    stopband [ceil + 800, min(Nyquist - 200, ceil + 3500, 23_800)].
+        let nyq = (self.sample_rate as f32 * 0.5).min(df * (SHORT_STORED_BINS - 1) as f32);
+        let p_lo = (((ceil - 4_000.0).max(4_000.0)) / df).floor() as usize;
+        let p_hi = (((ceil - 600.0).max(4_400.0)) / df).ceil() as usize;
+        let s_lo = ((ceil + 800.0) / df).floor() as usize;
+        let s_hi = (((ceil + 3_500.0).min(nyq - 200.0)) / df).ceil() as usize;
+
+        let p_lo = p_lo.clamp(1, SHORT_STORED_BINS - 1);
+        let p_hi = p_hi.clamp(p_lo + 1, SHORT_STORED_BINS);
+        let s_lo = s_lo.min(SHORT_STORED_BINS);
+        let s_hi = s_hi.min(SHORT_STORED_BINS);
+
+        let (zeroed_stopband, stop_corr, stop_std) = if s_hi >= s_lo + 3 {
+            let mut ep = Vec::with_capacity(n_hops);
+            let mut es = Vec::with_capacity(n_hops);
+            for h in 0..n_hops {
+                let row = &self.short_hop_db[h];
+                let mp = row[p_lo..p_hi].iter().map(|&v| f64::from(v)).sum::<f64>()
+                    / (p_hi - p_lo) as f64;
+                let ms = row[s_lo..s_hi].iter().map(|&v| f64::from(v)).sum::<f64>()
+                    / (s_hi - s_lo) as f64;
+                ep.push(mp);
+                es.push(ms);
+            }
+            let mean_p = ep.iter().sum::<f64>() / n_hops as f64;
+            let mean_s = es.iter().sum::<f64>() / n_hops as f64;
+            let mut cov = 0.0_f64;
+            let mut var_p = 0.0_f64;
+            let mut var_s = 0.0_f64;
+            for i in 0..n_hops {
+                let dp = ep[i] - mean_p;
+                let ds = es[i] - mean_s;
+                cov += dp * ds;
+                var_p += dp * dp;
+                var_s += ds * ds;
+            }
+            let std_p = (var_p / n_hops as f64).sqrt();
+            let std_s = (var_s / n_hops as f64).sqrt();
+            let corr = if std_p > 1e-6 && std_s > 1e-6 {
+                (cov / (var_p * var_s).sqrt()) as f32
+            } else {
+                0.0
+            };
+            let std_s_f32 = std_s as f32;
+            // Require meaningful passband variation (std_p >= 1.5 dB) so a
+            // completely static test tone cannot falsely appear decorrelated.
+            let is_zeroed = std_p >= 1.5
+                && corr < CORR_MAX_ZEROED_STOP_CORR
+                && std_s_f32 < CORR_MAX_ZEROED_STOP_STD_DB;
+            (is_zeroed, corr, std_s_f32)
+        } else {
+            (false, 1.0, 9.99)
+        };
+
+        LossyCorroboration {
+            corroborated: passband_holes || zeroed_stopband,
+            passband_holes,
+            zeroed_stopband,
+            hole_rate,
+            drop_rate,
+            stop_corr,
+            stop_std,
         }
     }
 
@@ -1322,6 +1596,54 @@ pub fn verify_eq_upgrade(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+struct LossyCorroboration {
+    corroborated: bool,
+    passband_holes: bool,
+    zeroed_stopband: bool,
+    hole_rate: f32,
+    drop_rate: f32,
+    stop_corr: f32,
+    stop_std: f32,
+}
+
+/// Smallest standard sample rate whose Nyquist (`rate / 2`) covers `ceiling_hz`,
+/// respecting the container's 44.1 kHz vs. 48 kHz family when the ceiling sits
+/// inside that band, and never exceeding `container_rate`.
+fn standard_rate_for_ceiling(ceiling_hz: u32, container_rate: u32) -> u32 {
+    if ceiling_hz == 0 || container_rate == 0 {
+        return container_rate;
+    }
+    let is_44k_family = container_rate.is_multiple_of(11_025);
+    let rate = if ceiling_hz <= 4_000 {
+        8_000
+    } else if ceiling_hz <= 5_512 {
+        11_025
+    } else if ceiling_hz <= 8_000 {
+        16_000
+    } else if ceiling_hz <= 11_025 {
+        22_050
+    } else if ceiling_hz <= 12_000 {
+        24_000
+    } else if ceiling_hz <= 16_000 {
+        32_000
+    } else if ceiling_hz <= 22_050 {
+        if is_44k_family { 44_100 } else { 48_000 }
+    } else if ceiling_hz <= 24_000 {
+        48_000
+    } else if ceiling_hz <= 44_100 {
+        if is_44k_family { 88_200 } else { 96_000 }
+    } else if ceiling_hz <= 48_000 {
+        96_000
+    } else if ceiling_hz <= 88_200 {
+        if is_44k_family { 176_400 } else { 192_000 }
+    } else {
+        192_000
+    };
+    rate.min(container_rate)
+}
+
 fn infer_content_rate(
     sample_rate: u32,
     spectral_ceiling_hz: u32,
@@ -1329,14 +1651,26 @@ fn infer_content_rate(
     max_slices: usize,
     ref_db: f32,
 ) -> u32 {
-    if sample_rate <= 44_100 {
+    if spectral_ceiling_hz == 0 || sample_rate == 0 {
         return sample_rate;
     }
+
+    // Any ceiling <= 16 kHz maps directly to the smallest standard rate whose
+    // Nyquist covers it (<= 32,000 Hz), regardless of container rate (e.g. a
+    // 12.2 kHz lowpassed 96 kHz file reads 32,000, never 44,100 or 96,000).
+    if spectral_ceiling_hz <= 16_000 {
+        return standard_rate_for_ceiling(spectral_ceiling_hz, sample_rate);
+    }
+
+    if sample_rate <= 44_100 {
+        return standard_rate_for_ceiling(spectral_ceiling_hz, sample_rate);
+    }
+
     if sample_rate <= 48_000 {
         if spectral_ceiling_hz <= 21_600 {
             return 44_100;
         }
-        return sample_rate;
+        return standard_rate_for_ceiling(spectral_ceiling_hz, sample_rate);
     }
 
     // High-rate container (> 48 kHz, e.g. 88.2 / 96 / 192 kHz):
@@ -1349,15 +1683,12 @@ fn infer_content_rate(
         && slice_mean_db(fine_p90, hi_lo, hi_hi) >= (ref_db - 24.0).max(CEILING_ABS_FLOOR_DB);
 
     if has_ultrasonic {
-        if sample_rate >= 176_400 && spectral_ceiling_hz <= 45_000 {
-            return 96_000;
-        }
-        return sample_rate;
+        return standard_rate_for_ceiling(spectral_ceiling_hz, sample_rate);
     }
 
     // No ultrasonic content: distinguish 44.1 kHz vs 48 kHz original content.
-    // A 44.1 kHz source upsampled to 96 kHz already rolls off across 21.6–23.8 kHz
-    // compared to 18–20 kHz, whereas a true 48 kHz source stays flat to ~23.5 kHz.
+    // A 44.1 kHz source upsampled to 96 kHz rolls off across 21.6–23.8 kHz
+    // relative to 18–20 kHz, whereas a true 48 kHz source stays flat to ~23.5 kHz.
     let pass_18_20 = slice_mean_db(fine_p90, 90.min(max_slices), 100.min(max_slices));
     let band_22_23 = slice_mean_db(fine_p90, 110.min(max_slices), 118.min(max_slices));
     if spectral_ceiling_hz <= 22_600 || (pass_18_20 - band_22_23) >= 6.0 {
@@ -1372,6 +1703,7 @@ fn classify_origin(
     spectral_ceiling_hz: u32,
     shelf_drop_db: f32,
     dead_above_db: f32,
+    corroboration: LossyCorroboration,
     active_hops: u64,
 ) -> (OriginClass, Confidence) {
     let hop_factor = ((active_hops as f32) / 24.0).clamp(0.4, 1.0);
@@ -1379,18 +1711,32 @@ fn classify_origin(
 
     let is_brickwall = shelf_drop_db >= SHELF_MIN_DROP_DB && dead_above_db <= -25.0;
 
-    // 1. Definite brickwall shelf below 20.9 kHz -> lossy / lowpassed origin.
+    // 1. Steep spectral ceiling below 20.9 kHz:
+    //    - WITH independent lossy corroboration -> MP3-class accusation.
+    //    - WITHOUT independent lossy corroboration -> honest `BandLimited`
+    //      (`lossy_origin = false`). Ceiling alone never accuses.
     if is_brickwall && spectral_ceiling_hz <= 20_900 {
         let shelf_conf = ((shelf_drop_db - SHELF_MIN_DROP_DB) / 25.0).clamp(0.0, 1.0);
-        let conf = (0.72 + 0.24 * shelf_conf) * hop_factor;
-        let class = if spectral_ceiling_hz <= 17_400 {
-            OriginClass::Mp3128OrBelow
-        } else if spectral_ceiling_hz <= 19_500 {
-            OriginClass::Mp3192
+        if corroboration.corroborated {
+            let bonus = if corroboration.passband_holes && corroboration.zeroed_stopband {
+                0.04
+            } else {
+                0.0
+            };
+            let conf = (0.72 + 0.22 * shelf_conf + bonus) * hop_factor;
+            let class = if spectral_ceiling_hz <= 17_400 {
+                OriginClass::Mp3128OrBelow
+            } else if spectral_ceiling_hz <= 19_500 {
+                OriginClass::Mp3192
+            } else {
+                OriginClass::Mp3320
+            };
+            return (class, Confidence::new(conf));
         } else {
-            OriginClass::Mp3320
-        };
-        return (class, Confidence::new(conf));
+            // Clear band-limiting, no independent lossy evidence -> BandLimited.
+            let conf = (0.70 + 0.20 * shelf_conf) * hop_factor;
+            return (OriginClass::BandLimited, Confidence::new(conf));
+        }
     }
 
     // 2. Full-bandwidth content up to >= 21.0 kHz (or within 1 kHz of 44.1 kHz
@@ -1624,5 +1970,18 @@ mod tests {
             warm.confidence.score()
         );
         assert!(!warm.lossy_origin);
+    }
+
+    #[test]
+    fn content_rate_derives_smallest_standard_rate_covering_ceiling() {
+        assert_eq!(standard_rate_for_ceiling(12_200, 96_000), 32_000);
+        assert_eq!(standard_rate_for_ceiling(11_200, 44_100), 24_000);
+        assert_eq!(standard_rate_for_ceiling(15_200, 44_100), 32_000);
+        assert_eq!(standard_rate_for_ceiling(16_800, 44_100), 44_100);
+        assert_eq!(standard_rate_for_ceiling(22_000, 44_100), 44_100);
+        assert_eq!(standard_rate_for_ceiling(22_000, 48_000), 48_000);
+        assert_eq!(standard_rate_for_ceiling(40_000, 96_000), 96_000);
+        assert_eq!(standard_rate_for_ceiling(40_000, 88_200), 88_200);
+        assert_eq!(standard_rate_for_ceiling(7_500, 48_000), 16_000);
     }
 }
