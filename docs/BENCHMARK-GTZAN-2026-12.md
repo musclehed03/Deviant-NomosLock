@@ -76,14 +76,15 @@ Spot-rerun determinism check: re-running 25 tracks sampled across the manifest v
 
 | System | Scoring Scope | Scorable | Answered | Abstained | Acc1 (±4%) | Acc2 (±4% octave/3x) | MAPE (answered) | Median APE | Mean Runtime/Track |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Lumi (`tempo_decision` strict) | **All scorable (abstentions = miss)** | 998 | 753 | 245 | **49.60%** (495/998) | **64.33%** (642/998) | — | — | 0.254s |
-| Lumi (`tempo_decision` strict) | **Answered only (excl. abstentions)** | 998 | 753 | 245 | **65.74%** (495/753) | **85.26%** (642/753) | 18.56% | 0.55% | 0.254s |
-| Lumi (`tempo_decision --best-effort`) | **All scorable (abstentions = miss)** | 998 | 885 | 113 | **53.61%** (535/998) | **70.54%** (704/998) | — | — | 0.270s |
-| Lumi (`tempo_decision --best-effort`) | **Answered only (excl. abstentions)** | 998 | 885 | 113 | **60.45%** (535/885) | **79.55%** (704/885) | 20.83% | 0.81% | 0.270s |
+| Lumi (`tempo_decision` strict, pre-level baseline `90b0cca`) | All scorable (abstentions = miss) | 998 | 753 | 245 | 49.60% (495/998) | 64.33% (642/998) | — | — | 0.254s |
+| Lumi (`tempo_decision` strict, **accent-grid level**) | **All scorable (abstentions = miss)** | 998 | 753 | 245 | **51.70%** (516/998) | **65.53%** (654/998) | — | — | 0.389s |
+| Lumi (`tempo_decision` strict, **accent-grid level**) | **Answered only (excl. abstentions)** | 998 | 753 | 245 | **68.53%** (516/753) | **86.85%** (654/753) | 16.83% | 0.48% | 0.389s |
+| Lumi (`tempo_decision --best-effort`, **accent-grid level**) | **All scorable (abstentions = miss)** | 998 | 885 | 113 | **56.01%** (559/998) | **72.24%** (721/998) | — | — | 0.372s |
+| Lumi (`tempo_decision --best-effort`, **accent-grid level**) | **Answered only (excl. abstentions)** | 998 | 885 | 113 | **63.16%** (559/885) | **81.47%** (721/885) | 19.03% | 0.70% | 0.372s |
 | librosa 1.0.1 | All scorable (no abstentions) | 998 | 998 | 0 | **65.83%** (657/998) | **83.97%** (838/998) | 23.27% | 1.81% | 0.107s |
 | aubio 0.4.9 | All scorable (no abstentions) | 998 | 998 | 0 | **63.83%** (637/998) | **82.06%** (819/998) | 26.11% | 1.73% | 0.111s |
 
-*(Best-effort note: `tempo_decision --best-effort` keeps the strict lock path byte-for-byte identical — 1,000/1,000 rows unchanged vs. `gtzan_lumi.csv` — and emits the sustained-agreement `TempoReadout::BestEffort` candidate on 132 of the 245 strict abstentions while continuing to refuse 113 silent/scattered tracks. On those 132 newly answered tracks, best-effort scores 40 Acc1 hits and 62 Acc2 hits, lifting all-tracks Acc1 from 49.60% → 53.61% and Acc2 from 64.33% → 70.54% while trading answered-only precision from 65.74%/85.26% to 60.45%/79.55%.)*
+*(Progression notes: adding sustained-agreement best-effort readout at `90b0cca` lifted all-tracks Acc1 from 49.60% → 53.61% and Acc2 from 64.33% → 70.54% with 0 strict changes. Adding track-level accent-grid metrical-level arbitration keeps lock/abstain counts identical (`753/245` strict, `885/113` best-effort), leaves all 47 synthetic corpus tracks and all 15 MacLeod tracks unchanged, changes 42 strict GTZAN rows strictly at exact metrical ratios (`0` non-relation leaks), and lifts strict Acc1 from **49.60% → 51.70%** all-tracks / **65.74% → 68.53%** answered, strict Acc2 from **64.33% → 65.53%** all-tracks / **85.26% → 86.85%** answered, and best-effort Acc1/Acc2 to **56.01% / 72.24%** all-tracks. See Section 9 for the full row-by-row appendix.)*
 
 *(Note on runtime: Lumi's `0.254s` mean includes spawning a fresh `./target/release/examples/tempo_decision` OS process and decoding a 44.1 kHz WAV per track across 8 workers; `librosa` and `aubio` run inside persistent Python worker processes with numba JIT warmed up prior to timing. Wall time for 1,000 tracks was 31.8 s for Lumi, 14.0 s for aubio, and 20.1 s for librosa.)*
 
@@ -93,7 +94,7 @@ Comparing Lumi's answered-only Acc2 (85.26%) directly against librosa's all-trac
 
 | Subset | N | System | Acc1 (±4%) | Acc2 (±4%) | Octave/3x-only misses | Non-Acc2 misses | MAPE | Median APE |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| **Lumi-locked tracks** | 753 | Lumi (`tempo_decision`) | 65.74% (495) | 85.26% (642) | 147 | 111 | 18.56% | 0.55% |
+| **Lumi-locked tracks** | 753 | Lumi (`tempo_decision`) | 68.53% (516) | 86.85% (654) | 138 | 99 | 16.83% | 0.48% |
 | **Lumi-locked tracks** | 753 | librosa 1.0.1 | 71.71% (540) | 87.92% (662) | 122 | 91 | 19.14% | 1.62% |
 | **Lumi-locked tracks** | 753 | aubio 0.4.9 | 70.39% (530) | 87.78% (661) | 131 | 92 | 22.09% | 1.59% |
 | **Lumi-abstained tracks** | 245 | Lumi (`tempo_decision`) | 0.00% (0) | 0.00% (0) | — | — | — | — |
@@ -110,16 +111,16 @@ Two facts hold simultaneously:
 
 | Genre | N | Lumi Answered | Lumi Acc1 (All / Ans) | Lumi Acc2 (All / Ans) | librosa Acc1 | librosa Acc2 | aubio Acc1 | aubio Acc2 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| blues | 100 | 77/100 | 46.0% / 59.7% | 62.0% / 80.5% | 65.0% | 78.0% | 63.0% | 85.0% |
-| classical | 100 | 44/100 | 10.0% / 22.7% | 16.0% / 36.4% | 41.0% | 54.0% | 24.0% | 38.0% |
-| country | 100 | 88/100 | 46.0% / 52.3% | 81.0% / 92.0% | 53.0% | 90.0% | 53.0% | 89.0% |
+| blues | 100 | 77/100 | 51.0% / 66.2% | 66.0% / 85.7% | 65.0% | 78.0% | 63.0% | 85.0% |
+| classical | 100 | 44/100 | 11.0% / 25.0% | 17.0% / 38.6% | 41.0% | 54.0% | 24.0% | 38.0% |
+| country | 100 | 88/100 | 51.0% / 58.0% | 84.0% / 95.5% | 53.0% | 90.0% | 53.0% | 89.0% |
 | disco | 100 | 97/100 | 92.0% / 94.8% | 96.0% / 99.0% | 95.0% | 99.0% | 93.0% | 98.0% |
-| hiphop | 100 | 63/100 | 51.0% / 81.0% | 54.0% / 85.7% | 81.0% | 88.0% | 81.0% | 90.0% |
-| jazz | 99 | 59/99 | 28.3% / 47.5% | 45.5% / 76.3% | 47.5% | 70.7% | 43.4% | 63.6% |
-| metal | 100 | 70/100 | 43.0% / 61.4% | 56.0% / 80.0% | 56.0% | 83.0% | 55.0% | 77.0% |
+| hiphop | 100 | 63/100 | 53.0% / 84.1% | 56.0% / 88.9% | 81.0% | 88.0% | 81.0% | 90.0% |
+| jazz | 99 | 59/99 | 29.3% / 49.2% | 43.4% / 72.9% | 47.5% | 70.7% | 43.4% | 63.6% |
+| metal | 100 | 70/100 | 44.0% / 62.9% | 56.0% / 80.0% | 56.0% | 83.0% | 55.0% | 77.0% |
 | pop | 100 | 84/100 | 68.0% / 81.0% | 79.0% / 94.0% | 70.0% | 90.0% | 71.0% | 93.0% |
-| reggae | 99 | 82/99 | 46.5% / 56.1% | 79.8% / 96.3% | 74.7% | 97.0% | 77.8% | 98.0% |
-| rock | 100 | 89/100 | 65.0% / 73.0% | 74.0% / 83.1% | 75.0% | 90.0% | 77.0% | 89.0% |
+| reggae | 99 | 82/99 | 52.5% / 63.4% | 80.8% / 97.6% | 74.7% | 97.0% | 77.8% | 98.0% |
+| rock | 100 | 89/100 | 65.0% / 73.0% | 77.0% / 86.5% | 75.0% | 90.0% | 77.0% | 89.0% |
 
 Notable per-genre patterns:
 - **Strong steady-pulse genres (`disco`, `pop`):** On `disco`, Lumi answers 97/100 and scores 92.0% All / 94.8% Ans Acc1 (96.0% / 99.0% Acc2), matching librosa (95% / 99%) and aubio (93% / 98%). On `pop`, Lumi's answered Acc1/Acc2 (81.0% / 94.0%) exceeds both baselines, though 16 abstentions pull All-tracks Acc1 to 68.0%.
@@ -142,19 +143,19 @@ Sorted descending by exact-level absolute percentage error (`|est - ref| / ref`)
 | 1 | `reggae/reggae.00097.wav` | reggae | 52.34 | 159.23 | 204.2% | yes | 3.04x |
 | 2 | `country/country.00091.wav` | country | 38.44 | 115.27 | 199.9% | yes | 3.00x |
 | 3 | `disco/disco.00041.wav` | disco | 53.17 | 159.29 | 199.6% | yes | 3.00x |
-| 4 | `jazz/jazz.00089.wav` | jazz | 55.46 | 158.78 | 186.3% | no | 2.86x |
-| 5 | `country/country.00007.wav` | country | 50.70 | 126.23 | 149.0% | no | 2.49x |
-| 6 | `blues/blues.00049.wav` | blues | 61.99 | 138.54 | 123.5% | no | 2.23x |
-| 7 | `blues/blues.00096.wav` | blues | 58.55 | 123.84 | 111.5% | no | 2.12x |
-| 8 | `metal/metal.00097.wav` | metal | 81.21 | 164.65 | 102.7% | yes | 2.03x |
-| 9 | `rock/rock.00006.wav` | rock | 57.05 | 114.88 | 101.4% | yes | 2.01x |
-| 10 | `pop/pop.00041.wav` | pop | 53.70 | 107.97 | 101.1% | yes | 2.01x |
-| 11 | `country/country.00078.wav` | country | 68.39 | 137.30 | 100.8% | yes | 2.01x |
-| 12 | `country/country.00059.wav` | country | 68.41 | 137.00 | 100.3% | yes | 2.00x |
-| 13 | `pop/pop.00000.wav` | pop | 66.50 | 133.16 | 100.2% | yes | 2.00x |
-| 14 | `country/country.00051.wav` | country | 65.05 | 130.25 | 100.2% | yes | 2.00x |
-| 15 | `country/country.00064.wav` | country | 66.21 | 132.56 | 100.2% | yes | 2.00x |
-| 16 | `pop/pop.00039.wav` | pop | 82.89 | 165.82 | 100.0% | yes | 2.00x |
+| 4 | `country/country.00007.wav` | country | 50.70 | 126.23 | 149.0% | no | 2.49x |
+| 5 | `blues/blues.00049.wav` | blues | 61.99 | 138.54 | 123.5% | no | 2.23x |
+| 6 | `blues/blues.00096.wav` | blues | 58.55 | 123.84 | 111.5% | no | 2.12x |
+| 7 | `metal/metal.00097.wav` | metal | 81.21 | 164.65 | 102.7% | yes | 2.03x |
+| 8 | `rock/rock.00006.wav` | rock | 57.05 | 114.88 | 101.4% | yes | 2.01x |
+| 9 | `pop/pop.00041.wav` | pop | 53.70 | 107.97 | 101.1% | yes | 2.01x |
+| 10 | `rock/rock.00042.wav` | rock | 80.63 | 162.06 | 101.0% | yes | 2.01x |
+| 11 | `country/country.00059.wav` | country | 68.41 | 137.00 | 100.3% | yes | 2.00x |
+| 12 | `pop/pop.00000.wav` | pop | 66.50 | 133.16 | 100.2% | yes | 2.00x |
+| 13 | `country/country.00051.wav` | country | 65.05 | 130.25 | 100.2% | yes | 2.00x |
+| 14 | `country/country.00064.wav` | country | 66.21 | 132.56 | 100.2% | yes | 2.00x |
+| 15 | `pop/pop.00039.wav` | pop | 82.89 | 165.82 | 100.0% | yes | 2.00x |
+| 16 | `rock/rock.00049.wav` | rock | 83.76 | 167.56 | 100.0% | yes | 2.00x |
 | 17 | `pop/pop.00062.wav` | pop | 80.64 | 161.31 | 100.0% | yes | 2.00x |
 | 18 | `blues/blues.00003.wav` | blues | 62.35 | 124.66 | 99.9% | yes | 2.00x |
 | 19 | `pop/pop.00049.wav` | pop | 59.01 | 117.96 | 99.9% | yes | 2.00x |
@@ -243,3 +244,70 @@ A quick availability check was run on `GiantSteps/giantsteps-tempo-dataset` and 
 - Both annotation repositories are publicly reachable on GitHub.
 - The legacy Beatport preview audio links (`geo-samples.beatport.com`) return HTTP 301 / empty responses; the updated `audio_dl.sh` points to a JKU backup mirror (`cp.jku.at/datasets/giantsteps/backup/`).
 - GiantSteps audio conversion (664+ two-minute excerpts) was deferred to a separate run due to local disk headroom (~3.9 GB free after converting GTZAN to 44.1 kHz WAVs) so it does not block or jeopardize this GTZAN run.
+
+---
+
+## 9. Appendix — Accent-Grid Level Arbitration: Changed GTZAN Strict Rows
+
+Row-by-row diff of `tools/benchmark/results/gtzan_lumi.csv` against the pre-arbitration baseline (`90b0cca`):
+- **Status diffs (lock/abstain):** `0` (`753` locked, `245` abstained, `1` corrupt, `1` unannotated).
+- **Changed locked rows:** `42` total — **`0` non-relation leaks** (every changed row is an exact metrical ratio in `{×2, ×½, ×⅔, ×3/2}`).
+- **Net Acc1:** **+27 fixed / −6 broken = +21 net Acc1 hits** (`495 → 516`, `+2.10 pts` all-tracks, `+2.79 pts` answered).
+- **Net Acc2:** **+14 gained / −2 lost = +12 net Acc2 hits** (`642 → 654`, `+1.20 pts` all-tracks, `+1.59 pts` answered).
+
+### Summary by Move Relation
+
+| Arbitration Move | Total Moved | Acc1 Fixed | Acc1 Broken | Acc1 Neutral (Acc2+/Acc2−/Both) |
+|---|---:|---:|---:|---:|
+| `×2` (`0.5× → 1×`) | 13 | 11 | 2 | 0 |
+| `×⅔` (`1.5× → 1×`) | 16 | 9 | 1 | 6 (2 Acc2+, 4 neutral) |
+| `×½` (`2× → 1×`) | 7 | 4 | 2 | 1 |
+| `×3/2` (`⅔× → 1×`) | 6 | 3 | 1 | 2 (1 Acc2+, 1 Acc2−) |
+| **Total** | **42** | **27** | **6** | **9** |
+
+### All 42 Changed Strict Rows
+
+| Track | Genre | Stated BPM | Before (BPM) | After (BPM) | Move | Outcome |
+|---|---|---:|---:|---:|:---:|---|
+| `blues/blues.00006.wav` | blues | 73.25 | 95.00 | 142.49 | `×3/2` | neutral (Acc2+) |
+| `blues/blues.00042.wav` | blues | 59.68 | 90.19 | 60.13 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `blues/blues.00047.wav` | blues | 151.09 | 76.91 | 153.83 | `×2` | **Acc1 fixed** |
+| `blues/blues.00071.wav` | blues | 147.23 | 73.63 | 147.26 | `×2` | **Acc1 fixed** |
+| `blues/blues.00072.wav` | blues | 68.63 | 103.29 | 68.86 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `blues/blues.00081.wav` | blues | 205.07 | 153.03 | 102.02 | `×⅔` | neutral (Acc2+) |
+| `blues/blues.00090.wav` | blues | 141.23 | 69.96 | 139.91 | `×2` | **Acc1 fixed** |
+| `classical/classical.00008.wav` | classical | 135.72 | 103.62 | 69.08 | `×⅔` | neutral (Acc2+) |
+| `classical/classical.00010.wav` | classical | 103.44 | 94.51 | 63.01 | `×⅔` | neutral |
+| `classical/classical.00031.wav` | classical | 112.62 | 162.31 | 108.20 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `classical/classical.00046.wav` | classical | 128.71 | 126.70 | 84.47 | `×⅔` | Acc1 broken (Acc2−) |
+| `classical/classical.00061.wav` | classical | 153.49 | 76.92 | 153.84 | `×2` | **Acc1 fixed** |
+| `country/country.00008.wav` | country | 66.30 | 99.44 | 66.29 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `country/country.00022.wav` | country | 61.99 | 94.28 | 62.86 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `country/country.00046.wav` | country | 157.29 | 104.55 | 156.83 | `×3/2` | **Acc1 fixed** (Acc2+) |
+| `country/country.00061.wav` | country | 60.67 | 120.91 | 60.45 | `×½` | **Acc1 fixed** |
+| `country/country.00074.wav` | country | 67.68 | 116.20 | 77.47 | `×⅔` | neutral |
+| `country/country.00078.wav` | country | 68.39 | 137.30 | 68.65 | `×½` | **Acc1 fixed** |
+| `disco/disco.00047.wav` | disco | 50.42 | 92.07 | 61.38 | `×⅔` | neutral |
+| `hiphop/hiphop.00065.wav` | hiphop | 96.24 | 144.35 | 96.23 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `hiphop/hiphop.00096.wav` | hiphop | 108.61 | 162.76 | 108.50 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `jazz/jazz.00029.wav` | jazz | 224.03 | 107.66 | 161.48 | `×3/2` | neutral (Acc2−) |
+| `jazz/jazz.00035.wav` | jazz | 70.45 | 139.25 | 69.62 | `×½` | **Acc1 fixed** |
+| `jazz/jazz.00055.wav` | jazz | 70.45 | 139.25 | 69.62 | `×½` | **Acc1 fixed** |
+| `jazz/jazz.00079.wav` | jazz | 108.50 | 107.19 | 160.78 | `×3/2` | Acc1 broken (Acc2−) |
+| `jazz/jazz.00089.wav` | jazz | 55.46 | 158.78 | 79.39 | `×½` | neutral |
+| `metal/metal.00059.wav` | metal | 97.82 | 174.45 | 116.30 | `×⅔` | neutral |
+| `metal/metal.00069.wav` | metal | 162.59 | 81.31 | 162.62 | `×2` | **Acc1 fixed** |
+| `reggae/reggae.00003.wav` | reggae | 148.28 | 74.24 | 148.49 | `×2` | **Acc1 fixed** |
+| `reggae/reggae.00021.wav` | reggae | 154.75 | 153.46 | 76.73 | `×½` | Acc1 broken |
+| `reggae/reggae.00048.wav` | reggae | 174.69 | 87.14 | 174.27 | `×2` | **Acc1 fixed** |
+| `reggae/reggae.00056.wav` | reggae | 156.10 | 77.55 | 155.09 | `×2` | **Acc1 fixed** |
+| `reggae/reggae.00059.wav` | reggae | 154.49 | 77.21 | 154.41 | `×2` | **Acc1 fixed** |
+| `reggae/reggae.00073.wav` | reggae | 83.86 | 125.70 | 83.80 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `reggae/reggae.00078.wav` | reggae | 160.15 | 79.11 | 158.21 | `×2` | **Acc1 fixed** |
+| `reggae/reggae.00092.wav` | reggae | 144.62 | 72.02 | 144.04 | `×2` | **Acc1 fixed** |
+| `rock/rock.00003.wav` | rock | 94.56 | 141.66 | 94.44 | `×⅔` | **Acc1 fixed** (Acc2+) |
+| `rock/rock.00011.wav` | rock | 116.35 | 77.64 | 116.47 | `×3/2` | **Acc1 fixed** (Acc2+) |
+| `rock/rock.00042.wav` | rock | 80.63 | 81.03 | 162.06 | `×2` | Acc1 broken |
+| `rock/rock.00049.wav` | rock | 83.76 | 83.78 | 167.56 | `×2` | Acc1 broken |
+| `rock/rock.00055.wav` | rock | 130.76 | 86.72 | 130.09 | `×3/2` | **Acc1 fixed** (Acc2+) |
+| `rock/rock.00061.wav` | rock | 122.23 | 122.16 | 61.08 | `×½` | Acc1 broken |

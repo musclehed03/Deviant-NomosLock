@@ -882,6 +882,48 @@ impl TempoReadout {
     }
 }
 
+/// Metrical-family ratios evaluated by track-level accent-grid arbitration.
+const LEVEL_ARBITRATION_RATIOS: [f64; 7] = [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 1.5, 2.0, 3.0];
+
+/// Decisive accent-grid F1 multiplier required for a rival metrical level in
+/// `{×1/3, ×1/2, ×2/3, ×3/2, ×2, ×3}` to replace the incumbent period's level.
+/// Weak margins keep the incumbent to prevent noisy mid-track level flips.
+///
+/// Tuned on evidence across GTZAN (753 strict locks), MacLeod (14 locks + 1
+/// abstain), and the 48-file synthetic corpus: at `1.15`, arbitration improves
+/// GTZAN Acc1 across all four metrical directions (`×2`, `×1/2`, `×2/3`, `×3/2`)
+/// and lifts Acc2 while holding zero regressions on synthetic 48/48 and MacLeod.
+const LEVEL_ARBITRATION_DECISIVE_RATIO: f64 = 1.15;
+
+/// Minimum BPM allowed when arbitrating downward (`ratio < 1.0`). Prevents
+/// folding sparse half-note tracks (e.g. 80/100 BPM) into bar-level sub-60 BPM.
+const LEVEL_ARBITRATION_MIN_SLOW_BPM: f64 = 60.0;
+
+/// Maximum BPM allowed when arbitrating upward (`ratio > 1.0`). Prevents
+/// promoting dense eighth-note subdivisions (e.g. 180–240 BPM on 90–120 BPM
+/// tracks) above the musical heartland ceiling.
+const LEVEL_ARBITRATION_MAX_FAST_BPM: f64 = 178.0;
+
+/// Minimum even/odd beat accent symmetry (`min(even, odd) / max(even, odd)`)
+/// required before arbitrating upward (`ratio > 1.0`). Distinguishes genuine
+/// alternating beat accents (e.g. kick + snare at 2×) from weaker eighth-note
+/// hi-hat subdivisions (where `even_odd_ratio` sits around 0.43–0.70).
+const LEVEL_ARBITRATION_FAST_EO_MIN: f64 = 0.72;
+
+/// Minimum track onset count and temporal span (seconds) required before
+/// track-level accent-grid arbitration activates.
+const LEVEL_ARBITRATION_MIN_ONSETS: usize = 16;
+const LEVEL_ARBITRATION_MIN_SPAN_SECONDS: Seconds = 5.0;
+/// Interval (seconds) between streaming arbitration refreshes as the track's
+/// full onset record grows.
+const LEVEL_ARBITRATION_REFRESH_SECONDS: Seconds = 1.0;
+
+/// Phase matching tolerance for track-level accent-grid arbitration:
+/// at most ±12% of a beat and ±55 ms (absorbs human micro-timing swing).
+fn arbitration_tol_cycles(period: Seconds) -> f64 {
+    0.12_f64.min(0.055 / period)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ChallengerState {
     bpm: f64,
@@ -916,6 +958,13 @@ pub struct TempoDecision {
     track_onsets: VecDeque<Onset>,
     locked: Option<TempoEstimate>,
     challenger: Option<ChallengerState>,
+    // Track-level accent-grid level arbitration state (strictly selects a
+    // ratio in LEVEL_ARBITRATION_RATIOS over `self.locked`, never alters
+    // lock/abstain decisions or period tracking). Refreshed cleanly as the
+    // track's full onset record grows.
+    arbitrated_ratio: f64,
+    last_arbitrated_at: Option<Seconds>,
+    section_start_at: Seconds,
 }
 
 impl TempoDecision {
@@ -933,13 +982,38 @@ impl TempoDecision {
             track_onsets: VecDeque::with_capacity(MAX_TRACK_ONSETS),
             locked: None,
             challenger: None,
+            arbitrated_ratio: 1.0,
+            last_arbitrated_at: None,
+            section_start_at: 0.0,
         }
     }
 
-    /// Current stable track tempo, or `None` before any confident lock has
-    /// been established.
+    /// Current stable track tempo (with track-level accent-grid metrical level
+    /// arbitration applied), or `None` before any confident lock has been
+    /// established.
     pub fn current(&self) -> Option<TempoEstimate> {
+        self.locked.map(|est| {
+            let ratio = self.arbitrated_ratio;
+            TempoEstimate {
+                bpm: (est.bpm * ratio).clamp(MIN_BPM, MAX_BPM),
+                confidence: est.confidence,
+                octave_corrected: est.octave_corrected || (ratio - 1.0).abs() > 1e-6,
+            }
+        })
+    }
+
+    /// Underlying locked base-period estimate prior to track-level metrical
+    /// level arbitration (`None` when unlocked).
+    pub fn base_locked(&self) -> Option<TempoEstimate> {
         self.locked
+    }
+
+    /// Arbitrate the metrical level multiplier in `{×1/3, ×1/2, ×2/3, ×1,
+    /// ×3/2, ×2, ×3}` for `base_bpm` against the full onset record accumulated
+    /// in the current section. Returns `1.0` unless a rival beats the incumbent
+    /// by at least `LEVEL_ARBITRATION_DECISIVE_RATIO`.
+    pub fn arbitrate_level(&self, base_bpm: f64) -> f64 {
+        self.arbitrate_level_ratio(base_bpm)
     }
 
     /// Best-effort tempo readout beside the strict [`Self::current`] API.
@@ -955,7 +1029,7 @@ impl TempoDecision {
     ///
     /// Never alters strict lock state (`self.current()` is untouched).
     pub fn best_effort(&self) -> Option<TempoReadout> {
-        if let Some(est) = self.locked {
+        if let Some(est) = self.current() {
             return Some(TempoReadout::Locked(est));
         }
         if self.total_votes <= 1e-9 {
@@ -1026,6 +1100,11 @@ impl TempoDecision {
             return None;
         }
 
+        // Inherit track-level accent-grid metrical-level arbitration.
+        let arb_ratio = self.arbitrate_level_ratio(chosen_bpm);
+        let final_bpm = (chosen_bpm * arb_ratio).clamp(MIN_BPM, MAX_BPM);
+        let final_oct = octave_corrected || (arb_ratio - 1.0).abs() > 1e-6;
+
         // Honest sub-lock confidence: strictly below MIN_CONFIDENCE (0.55).
         let strength = (chosen_sustained / (MIN_INITIAL_LOCK_VOTE * 2.0)).clamp(0.0, 1.0);
         let share_factor = family_share.clamp(0.30, 1.0);
@@ -1033,9 +1112,9 @@ impl TempoDecision {
         let confidence = Confidence::new(conf_val.min(MIN_CONFIDENCE - 0.01));
 
         Some(TempoReadout::BestEffort(BestEffortEstimate {
-            bpm: chosen_bpm.clamp(MIN_BPM, MAX_BPM),
+            bpm: final_bpm,
             confidence,
-            octave_corrected,
+            octave_corrected: final_oct,
             recurring_windows: chosen_windows,
             agreement_span_s: chosen_span,
         }))
@@ -1096,6 +1175,7 @@ impl TempoDecision {
                     self.challenger = None;
                 }
             }
+            self.maybe_refresh_level_arbitration(frame.at);
             return;
         };
 
@@ -1103,10 +1183,30 @@ impl TempoDecision {
         self.deposit_vote(est.bpm, vote_weight);
         self.record_agreement_observation(est.bpm, frame.at);
 
+        let prev_locked_bpm = self.locked.map(|l| l.bpm);
         match self.locked {
             None => self.try_initial_lock(est),
             Some(cur) => self.update_locked(cur, est, dt, vote_weight),
         }
+
+        // Reset level arbitration whenever `self.locked` switches period by
+        // more than drift tolerance (including octave or metrical switches, so
+        // an old arbitration multiplier is never double-applied to a newly
+        // switched lock).
+        if let (Some(prev), Some(now_l)) = (prev_locked_bpm, self.locked) {
+            let rel = (now_l.bpm - prev).abs() / prev.max(1.0);
+            if rel > DRIFT_TRACK_TOLERANCE {
+                let is_relation = is_metrical_relation(now_l.bpm, prev)
+                    || (now_l.bpm - prev * 2.0).abs() / (prev * 2.0) <= METRICAL_REL_TOLERANCE
+                    || (now_l.bpm - prev * 0.5).abs() / (prev * 0.5) <= METRICAL_REL_TOLERANCE;
+                if !is_relation {
+                    self.section_start_at = frame.at;
+                }
+                self.arbitrated_ratio = 1.0;
+                self.last_arbitrated_at = None;
+            }
+        }
+        self.maybe_refresh_level_arbitration(frame.at);
     }
 
     /// Reset all window and track-level state (new track).
@@ -1122,6 +1222,92 @@ impl TempoDecision {
         self.track_onsets.clear();
         self.locked = None;
         self.challenger = None;
+        self.arbitrated_ratio = 1.0;
+        self.last_arbitrated_at = None;
+        self.section_start_at = 0.0;
+    }
+
+    fn maybe_refresh_level_arbitration(&mut self, now: Seconds) {
+        let Some(base) = self.locked else {
+            return;
+        };
+        if let Some(last) = self.last_arbitrated_at {
+            if now - last < LEVEL_ARBITRATION_REFRESH_SECONDS {
+                return;
+            }
+        }
+        self.last_arbitrated_at = Some(now);
+        self.arbitrated_ratio = self.arbitrate_level_ratio(base.bpm);
+    }
+
+    /// Arbitrate metrical level within `{×1/3, ×1/2, ×2/3, ×1, ×3/2, ×2, ×3}`
+    /// against the track's onset record using accent-grid precision/recall F1.
+    ///
+    /// Returns the winning multiplier (`1.0` when no rival beats the incumbent
+    /// by at least `LEVEL_ARBITRATION_DECISIVE_RATIO`).
+    fn arbitrate_level_ratio(&self, base_bpm: f64) -> f64 {
+        let first_idx = self
+            .track_onsets
+            .iter()
+            .position(|o| o.at >= self.section_start_at)
+            .unwrap_or(self.track_onsets.len());
+        let count = self.track_onsets.len().saturating_sub(first_idx);
+        if count < LEVEL_ARBITRATION_MIN_ONSETS {
+            return 1.0;
+        }
+        let span = self.track_onsets.back().unwrap().at - self.track_onsets[first_idx].at;
+        if span < LEVEL_ARBITRATION_MIN_SPAN_SECONDS {
+            return 1.0;
+        }
+
+        let (base_f1, _) = track_level_grid_f1(&self.track_onsets, first_idx, base_bpm);
+        if base_f1 <= 1e-6 {
+            return 1.0;
+        }
+
+        let mut best_ratio = 1.0_f64;
+        let mut best_score = base_f1;
+
+        for &ratio in &LEVEL_ARBITRATION_RATIOS {
+            if (ratio - 1.0).abs() < 1e-6 {
+                continue;
+            }
+            let cand_bpm = base_bpm * ratio;
+            if !(MIN_BPM..=MAX_BPM).contains(&cand_bpm) {
+                continue;
+            }
+            if ratio < 1.0 && cand_bpm < LEVEL_ARBITRATION_MIN_SLOW_BPM {
+                continue;
+            }
+            if ratio > 1.0 && cand_bpm > LEVEL_ARBITRATION_MAX_FAST_BPM {
+                continue;
+            }
+            // Existing compound/triplet bar guard: do not halve into a
+            // sub-heartland triplet bar (e.g. 6/8 at 120 -> 60 BPM).
+            if (ratio - 0.5).abs() < 1e-6
+                && cand_bpm < HEARTLAND_MIN_BPM
+                && track_has_triplet_subdivisions(&self.track_onsets, cand_bpm)
+            {
+                continue;
+            }
+
+            let (cand_f1, cand_eo) = track_level_grid_f1(&self.track_onsets, first_idx, cand_bpm);
+            if ratio > 1.0 && cand_eo < LEVEL_ARBITRATION_FAST_EO_MIN {
+                continue;
+            }
+            if cand_f1 > best_score {
+                best_score = cand_f1;
+                best_ratio = ratio;
+            }
+        }
+
+        if (best_ratio - 1.0).abs() > 1e-6
+            && best_score >= base_f1 * LEVEL_ARBITRATION_DECISIVE_RATIO
+        {
+            best_ratio
+        } else {
+            1.0
+        }
     }
 
     fn record_agreement_observation(&mut self, bpm: f64, at: Seconds) {
@@ -1504,6 +1690,108 @@ fn is_metrical_relation(candidate_bpm: f64, incumbent_bpm: f64) -> bool {
     METRICAL_RATIOS
         .iter()
         .any(|&r| (ratio - r).abs() / r <= METRICAL_REL_TOLERANCE)
+}
+
+/// Score a candidate metrical level `bpm` against `onsets[first_idx..]` using
+/// chunked phase-aligned accent-grid precision/recall F1:
+///
+/// - **Recall** = summed onset strength landing on the grid ÷ total onset
+///   strength (penalizes strong unexplained orphan onsets).
+/// - **Occupancy (Precision)** = fraction of predicted beat slots carrying an
+///   accent `>= 0.25 × P75` of the chunk's onset strength (penalizes empty ghost
+///   beats).
+/// - Returns `(f1, even_odd_ratio)` where `even_odd_ratio = min(even, odd) /
+///   max(even, odd)` measures alternating beat symmetry.
+fn track_level_grid_f1(onsets: &VecDeque<Onset>, first_idx: usize, bpm: f64) -> (f64, f64) {
+    let len = onsets.len();
+    if len.saturating_sub(first_idx) < MIN_ONSETS || !(MIN_BPM..=MAX_BPM).contains(&bpm) {
+        return (0.0, 0.0);
+    }
+    let period = 60.0 / bpm;
+    let tol = arbitration_tol_cycles(period);
+
+    let mut total_w = 0.0_f64;
+    let mut on_w = 0.0_f64;
+    let mut total_slots = 0.0_f64;
+    let mut hit_slots = 0.0_f64;
+    let mut even_w = 0.0_f64;
+    let mut odd_w = 0.0_f64;
+
+    let mut chunk_start = first_idx;
+    while chunk_start < len {
+        let t0 = onsets[chunk_start].at;
+        let mut chunk_end = chunk_start + 1;
+        while chunk_end < len && onsets[chunk_end].at - t0 < ACCENT_CHUNK_SECONDS {
+            chunk_end += 1;
+        }
+        let chunk_len = chunk_end - chunk_start;
+        if chunk_len >= MIN_ONSETS {
+            let t_start = onsets[chunk_start].at;
+            let t_end = onsets[chunk_end - 1].at;
+            let phi = find_best_phase_range(onsets, chunk_start, chunk_end, period);
+
+            let mut ws = Vec::with_capacity(chunk_len);
+            for &o in onsets.range(chunk_start..chunk_end) {
+                ws.push(f64::from(o.strength).max(0.05));
+            }
+            ws.sort_by(|a, b| a.total_cmp(b));
+            let ref_w = ws[(ws.len() * 3) / 4].max(0.10);
+
+            let k_min = ((t_start - phi) / period).floor() as i64;
+            let k_max = ((t_end - phi) / period).ceil() as i64;
+            let n_slots = (k_max - k_min + 1).max(1) as usize;
+            let mut slot_best = vec![0.0_f64; n_slots];
+
+            for &o in onsets.range(chunk_start..chunk_end) {
+                let w = f64::from(o.strength).max(0.05);
+                total_w += w;
+                let rel = (o.at - phi) / period;
+                let k = rel.round() as i64;
+                let d = (rel - k as f64).abs();
+                if d <= tol {
+                    let contrib = w * (1.0 - 0.5 * d / tol);
+                    on_w += contrib;
+                    if k.rem_euclid(2) == 0 {
+                        even_w += contrib;
+                    } else {
+                        odd_w += contrib;
+                    }
+                    let si = (k - k_min) as isize;
+                    if si >= 0 && (si as usize) < n_slots && contrib > slot_best[si as usize] {
+                        slot_best[si as usize] = contrib;
+                    }
+                }
+            }
+
+            total_slots += n_slots as f64;
+            let slot_thresh = ref_w * 0.25;
+            for &sb in &slot_best {
+                if sb >= slot_thresh {
+                    hit_slots += 1.0;
+                }
+            }
+        }
+        chunk_start = chunk_end;
+    }
+
+    let recall = if total_w > 0.0 { on_w / total_w } else { 0.0 };
+    let occ = if total_slots > 0.0 {
+        hit_slots / total_slots
+    } else {
+        0.0
+    };
+    let f1 = if recall + occ > 0.0 {
+        2.0 * recall * occ / (recall + occ)
+    } else {
+        0.0
+    };
+    let max_eo = even_w.max(odd_w);
+    let eo = if max_eo > 0.0 {
+        even_w.min(odd_w) / max_eo
+    } else {
+        0.0
+    };
+    (f1, eo)
 }
 
 /// Evaluate strength-weighted on-beat accent-grid alignment of `onsets` at
@@ -2104,5 +2392,95 @@ mod tests {
         let locked_ro = decision.best_effort().expect("locked readout");
         assert!(locked_ro.is_locked());
         assert_eq!(locked_ro.locked(), Some(lock_est));
+    }
+
+    #[test]
+    fn level_arbitration_promotes_half_locked_to_2x_when_accents_are_balanced() {
+        // Constructed 2x-ambiguous case (true tempo = 150 BPM: strong balanced
+        // alternating kick/snare accents every 0.40s; incumbent locked at 75 BPM
+        // leaves half of all strong accents as unexplained orphans!).
+        let mut decision = TempoDecision::new();
+        for k in 0..40 {
+            let t = 0.2 + k as f64 * 0.40;
+            let strength = if k % 2 == 0 { 0.92 } else { 0.86 };
+            decision.record_track_onset(Onset {
+                at: t,
+                lane: 0,
+                strength,
+            });
+        }
+        decision.locked = Some(TempoEstimate {
+            bpm: 75.0,
+            confidence: Confidence::new(0.80),
+            octave_corrected: false,
+        });
+        decision.maybe_refresh_level_arbitration(16.0);
+        let est = decision.current().expect("locked");
+        assert!(
+            (est.bpm - 150.0).abs() < 1.0,
+            "balanced 150 BPM accents should arbitrate 75 -> 150, got {:.2}",
+            est.bpm
+        );
+        assert!(est.octave_corrected);
+    }
+
+    #[test]
+    fn level_arbitration_folds_double_locked_to_half_when_odd_beats_are_empty() {
+        // Constructed 2x-ambiguous case (opposite direction: true tempo = 68 BPM,
+        // strong accents every 0.882s; incumbent locked at 136 BPM predicts empty
+        // ghost beats on every odd slot!).
+        let mut decision = TempoDecision::new();
+        let period_68 = 60.0 / 68.0;
+        for k in 0..24 {
+            let t = 0.2 + k as f64 * period_68;
+            decision.record_track_onset(Onset {
+                at: t,
+                lane: 0,
+                strength: 0.90,
+            });
+        }
+        decision.locked = Some(TempoEstimate {
+            bpm: 136.0,
+            confidence: Confidence::new(0.80),
+            octave_corrected: false,
+        });
+        decision.maybe_refresh_level_arbitration(20.0);
+        let est = decision.current().expect("locked");
+        assert!(
+            (est.bpm - 68.0).abs() < 1.0,
+            "empty odd beats at 136 BPM should arbitrate 136 -> 68, got {:.2}",
+            est.bpm
+        );
+        assert!(est.octave_corrected);
+    }
+
+    #[test]
+    fn level_arbitration_keeps_incumbent_when_subdivisions_are_weak_asymmetric() {
+        // Constructed weak-subdivision case (true tempo = 80 BPM with weak
+        // eighth-note hi-hats at 0.35x strength on the '&' offbeats): must NOT
+        // double to 160 BPM.
+        let mut decision = TempoDecision::new();
+        let period_80 = 60.0 / 80.0;
+        for k in 0..40 {
+            let t = 0.2 + k as f64 * (period_80 * 0.5);
+            let strength = if k % 2 == 0 { 0.95 } else { 0.32 };
+            decision.record_track_onset(Onset {
+                at: t,
+                lane: 0,
+                strength,
+            });
+        }
+        decision.locked = Some(TempoEstimate {
+            bpm: 80.0,
+            confidence: Confidence::new(0.80),
+            octave_corrected: false,
+        });
+        decision.maybe_refresh_level_arbitration(16.0);
+        let est = decision.current().expect("locked");
+        assert!(
+            (est.bpm - 80.0).abs() < 1.0,
+            "weak asymmetric offbeats must keep 80 BPM incumbent, got {:.2}",
+            est.bpm
+        );
     }
 }

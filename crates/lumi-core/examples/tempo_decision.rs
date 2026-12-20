@@ -95,12 +95,12 @@ fn main() {
         decision.push(&frame);
         frame_offset += chunk.len() / ch;
         polls += 1;
-        if let Some(est) = decision.current() {
+        if let Some(base) = decision.base_locked() {
             let now = frame_offset as f64 / f64::from(sample_rate);
             if first_lock_at.is_none() {
                 first_lock_at = Some(now);
             }
-            locks.push(est.bpm);
+            locks.push(base.bpm);
         }
     }
 
@@ -130,7 +130,11 @@ fn main() {
     } else {
         let mut sorted = locks.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let median = sorted[sorted.len() / 2];
+        let base_median = sorted[sorted.len() / 2];
+        // Apply track-level accent-grid metrical-level arbitration against the
+        // track's full accumulated onset record (never alters period or lock/abstain).
+        let arb_ratio = decision.arbitrate_level(base_median);
+        let median = (base_median * arb_ratio).clamp(40.0, 240.0);
         let pct = 100.0 * locks.len() as f64 / polls as f64;
         println!(
             "{}: median locked {:.2} BPM | locked {:.0}% of track | first lock at {:.1}s of {:.0}s",
