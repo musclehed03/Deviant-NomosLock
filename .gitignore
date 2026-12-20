@@ -1,5 +1,6 @@
 /target
 Cargo.lock
 corpus/*.wav
+corpus-key/*.wav
 corpus-real/*.mp3
 corpus-real/*.wav

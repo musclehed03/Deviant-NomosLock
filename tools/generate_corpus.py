@@ -966,5 +966,416 @@ def main():
     print("manifest:", len(manifest["files"]), "files")
 
 
+# ---------------------------------------------------------------------------
+# Musical key corpus (`corpus-key/`) — Batch 4 ground truth by construction
+# ---------------------------------------------------------------------------
+
+PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+KEY_FILE_NAMES = ["C", "Cs", "D", "Ds", "E", "F", "Fs", "G", "Gs", "A", "As", "B"]
+KEY_DURATION = 16.0
+
+
+def midi_to_hz(midi):
+    return 440.0 * (2.0 ** ((midi - 69) / 12.0))
+
+
+def render_key_loop(tonic_pc, mode, progression, bpm=120.0, subharmonic=False, seed=101):
+    """Synthesize a 16 s musical loop in `(tonic_pc, mode)` using KS plucks,
+    a warm sustained triad pad, a root bass line, and a simple diatonic melody.
+
+    `progression`: list of `(root_offset_semitones, chord_intervals)` for 4 bars.
+    If `subharmonic` is True, adds a physically real f0/2 subharmonic layer
+    (fundamental f0/2 + odd subharmonic partials 3*(f0/2) and 5*(f0/2), as in
+    kargyraa throat singing or sub-octave synth basses) beneath the bass.
+    """
+    n = int(SR * KEY_DURATION)
+    buf = [0.0] * n
+    beat = 60.0 / bpm
+    bar = 4 * beat
+
+    # Place bass root comfortably in octave 2 (MIDI 36..47: C2=65.4 Hz .. B2=123.5 Hz).
+    base_bass_midi = 36 + tonic_pc
+    base_pad_midi = 48 + tonic_pc
+    base_mel_midi = 60 + tonic_pc
+
+    # Scale degrees for a simple melody resolving cleanly to the tonic.
+    if mode == "major":
+        # 1, 3, 5, 6, 5, 4, 3, 2, ... resolving to 1 on final bar.
+        mel_degrees = [
+            [0, 4, 7, 4],
+            [7, 11, 14, 11],
+            [9, 12, 9, 7],
+            [5, 4, 2, 0],
+        ]
+    else:
+        # Genuinely minor melody (minor 3rd = +3, minor 6th = +8, tonic resolution).
+        mel_degrees = [
+            [0, 3, 7, 3],
+            [5, 8, 12, 8],
+            [7, 10 if progression[2][1] == (0, 3, 7) else 11, 7, 5],
+            [3, 2, 0, 0],
+        ]
+
+    # Cache KS pluck clips by (midi, dur_ms) for speed.
+    pluck_cache = {}
+
+    def get_pluck(midi, dur, bright=0.38, damp=0.996):
+        key = (midi, int(dur * 1000), int(bright * 100))
+        if key not in pluck_cache:
+            pluck_cache[key] = ks_pluck(
+                midi_to_hz(midi), dur, bright=bright, damp=damp, seed=seed + midi
+            )
+        return pluck_cache[key]
+
+    t = LEAD_IN
+    bar_idx = 0
+    while t < KEY_DURATION - 0.5:
+        root_off, intervals = progression[bar_idx % len(progression)]
+        # Keep bass root close to tonic octave (fold down if > +7 semitones).
+        bass_midi = base_bass_midi + root_off
+        if bass_midi > 50:
+            bass_midi -= 12
+        bass_hz = midi_to_hz(bass_midi)
+
+        pad_midis = [base_pad_midi + root_off + iv for iv in intervals]
+        # Fold very high pad chords down an octave for warm voicing.
+        if pad_midis[0] > 62:
+            pad_midis = [m - 12 for m in pad_midis]
+
+        bar_start = int(t * SR)
+        bar_len = min(int(bar * SR), n - bar_start)
+
+        # 1. Warm sustained pad + bass line (hits on beats 1 and 3, accented on 1).
+        pad_freqs = [midi_to_hz(m) for m in pad_midis]
+        for i in range(bar_len):
+            dt = i / SR
+            env_pad = min(1.0, dt / 0.08) * min(1.0, (bar - dt) / 0.08)
+            pad_v = 0.0
+            for f in pad_freqs:
+                pad_v += (
+                    math.sin(2 * math.pi * f * dt) * 0.14
+                    + math.sin(2 * math.pi * f * 2.0 * dt) * 0.05
+                    + math.sin(2 * math.pi * f * 3.0 * dt) * 0.02
+                )
+            pad_v *= env_pad
+
+            # Bass note on beat 1 (stronger) and beat 3.
+            b_pos = dt % (2 * beat)
+            b_gain = 1.0 if dt < 2 * beat else 0.72
+            b_env = min(1.0, b_pos / 0.015) * math.exp(-b_pos * 2.4) * b_gain
+            bass_v = (
+                math.sin(2 * math.pi * bass_hz * dt) * 0.34
+                + math.sin(2 * math.pi * bass_hz * 2.0 * dt) * 0.14
+                + math.sin(2 * math.pi * bass_hz * 3.0 * dt) * 0.05
+            ) * b_env
+
+            if subharmonic:
+                # Physically real f0/2 subharmonic layer (kargyraa / sub-synth):
+                # fundamental at f0/2 plus odd subharmonic partials 3*(f0/2) and 5*(f0/2).
+                sub_hz = bass_hz * 0.5
+                sub_v = (
+                    math.sin(2 * math.pi * sub_hz * dt) * 0.28
+                    + math.sin(2 * math.pi * sub_hz * 3.0 * dt) * 0.16
+                    + math.sin(2 * math.pi * sub_hz * 5.0 * dt) * 0.06
+                ) * b_env
+                bass_v += sub_v
+
+            buf[bar_start + i] += pad_v + bass_v
+
+        # 2. KS pluck arpeggio in 8th notes across the chord tones.
+        arp_notes = pad_midis + [pad_midis[0] + 12]
+        for step in range(8):
+            st = int((t + step * (beat / 2)) * SR)
+            clip = get_pluck(arp_notes[step % len(arp_notes)], 0.55, bright=0.35, damp=0.995)
+            gain = 0.14 if step % 2 == 0 else 0.10
+            for i, s in enumerate(clip):
+                if st + i < n:
+                    buf[st + i] += s * gain
+
+        # 3. Simple KS melody (quarter notes on each beat).
+        deg_bar = mel_degrees[bar_idx % len(mel_degrees)]
+        for b in range(4):
+            mt = int((t + b * beat) * SR)
+            m_midi = base_mel_midi + deg_bar[b]
+            clip = get_pluck(m_midi, 0.70, bright=0.42, damp=0.996)
+            gain = 0.18 if b == 0 else 0.14
+            for i, s in enumerate(clip):
+                if mt + i < n:
+                    buf[mt + i] += s * gain
+
+        t += bar
+        bar_idx += 1
+
+    peak = max((abs(x) for x in buf), default=1.0)
+    scale = 0.85 / max(peak, 1e-6)
+    return [max(-1.0, min(1.0, x * scale)) for x in buf]
+
+
+def probe_wholetone():
+    """Symmetrical whole-tone augmented-triad loop (6-fold pitch symmetry).
+    No tonal center exists; CORRECT key result is None."""
+    n = int(SR * KEY_DURATION)
+    buf = [0.0] * n
+    beat = 0.5
+    roots = [0, 2, 4, 6, 8, 10]
+    t = LEAD_IN
+    idx = 0
+    while t < KEY_DURATION - 0.5:
+        r = roots[idx % len(roots)]
+        start = int(t * SR)
+        seg = min(int(beat * SR), n - start)
+        freqs = [midi_to_hz(48 + r + iv) for iv in (0, 4, 8)]
+        bass_f = midi_to_hz(36 + r)
+        for i in range(seg):
+            dt = i / SR
+            env = min(1.0, dt / 0.02) * min(1.0, (beat - dt) / 0.02)
+            v = math.sin(2 * math.pi * bass_f * dt) * 0.25
+            for f in freqs:
+                v += math.sin(2 * math.pi * f * dt) * 0.20
+                v += math.sin(2 * math.pi * f * 2.0 * dt) * 0.06
+            buf[start + i] += v * env
+        t += beat
+        idx += 1
+    return [max(-1.0, min(1.0, x)) for x in buf]
+
+
+def probe_chromatic():
+    """Equal-weight 12-tone chromatic sequence cycling through all pitch classes.
+    No tonal center exists; CORRECT key result is None."""
+    n = int(SR * KEY_DURATION)
+    buf = [0.0] * n
+    step_dur = 0.25
+    t = LEAD_IN
+    idx = 0
+    while t < KEY_DURATION - 0.3:
+        pc = idx % 12
+        start = int(t * SR)
+        seg = min(int(step_dur * SR), n - start)
+        f1 = midi_to_hz(48 + pc)
+        f2 = midi_to_hz(60 + pc)
+        for i in range(seg):
+            dt = i / SR
+            env = min(1.0, dt / 0.015) * min(1.0, (step_dur - dt) / 0.015)
+            v = (
+                math.sin(2 * math.pi * f1 * dt) * 0.30
+                + math.sin(2 * math.pi * f2 * dt) * 0.22
+                + math.sin(2 * math.pi * f1 * 2.0 * dt) * 0.10
+            )
+            buf[start + i] += v * env
+        t += step_dur
+        idx += 1
+    return [max(-1.0, min(1.0, x)) for x in buf]
+
+
+def probe_drone_a():
+    """Sustained drone on A2 (110 Hz) with natural harmonic overtones.
+    A tonic of A (major or minor, low/moderate confidence) is defensible;
+    a confident unrelated key is a failure."""
+    n = int(SR * KEY_DURATION)
+    buf = [0.0] * n
+    f0 = 110.0
+    for i in range(n):
+        tt = i / SR
+        if tt < LEAD_IN:
+            continue
+        env = min(1.0, (tt - LEAD_IN) / 0.15)
+        v = 0.0
+        for h in range(1, 7):
+            v += math.sin(2 * math.pi * f0 * h * tt) * (0.45 / h)
+        buf[i] = v * env
+    return [max(-1.0, min(1.0, x)) for x in buf]
+
+
+def probe_white_noise():
+    """Pure white noise with gentle amplitude swells. CORRECT key: None."""
+    rng = random.Random(2026)
+    n = int(SR * KEY_DURATION)
+    return [rng.uniform(-0.35, 0.35) for _ in range(n)]
+
+
+def probe_khoomei_d():
+    """Khoomei-style overtone melody (H8-H13) over a fixed D3 (146.83 Hz) drone.
+    The musical tonic is D (the drone's pitch class)."""
+    n = int(SR * KEY_DURATION)
+    buf = [0.0] * n
+    steps = [8, 9, 10, 12, 13, 12, 10, 9]
+    f0 = midi_to_hz(50)  # D3 = 146.832 Hz
+    for i in range(n):
+        tt = i / SR
+        if tt < LEAD_IN:
+            continue
+        mel = steps[int((tt - LEAD_IN) / 0.8) % len(steps)]
+        v = 0.0
+        for h in range(1, 17):
+            gain = 0.55 / h
+            if h == mel:
+                gain = 0.90
+            elif abs(h - mel) == 1:
+                gain *= 0.1
+            v += math.sin(2 * math.pi * f0 * h * tt) * gain
+        buf[i] = v * 0.38
+    return [max(-1.0, min(1.0, x)) for x in buf]
+
+
+def generate_key_corpus(out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    manifest = {"sample_rate": SR, "lead_in_seconds": LEAD_IN, "files": []}
+
+    # Major progressions: I-V-vi-IV (relative-minor trap!) and I-IV-V-I.
+    prog_maj_pop = [(0, (0, 4, 7)), (7, (0, 4, 7)), (9, (0, 3, 7)), (5, (0, 4, 7))]
+    prog_maj_cad = [(0, (0, 4, 7)), (5, (0, 4, 7)), (7, (0, 4, 7)), (0, (0, 4, 7))]
+
+    # Minor progressions: i-iv-V-i (harmonic minor) and i-iv-v-i (pure natural
+    # minor with NO raised leading tone, genuinely testing relative-major separation).
+    prog_min_harm = [(0, (0, 3, 7)), (5, (0, 3, 7)), (7, (0, 4, 7)), (0, (0, 3, 7))]
+    prog_min_nat = [(0, (0, 3, 7)), (5, (0, 3, 7)), (7, (0, 3, 7)), (0, (0, 3, 7))]
+
+    for pc in range(12):
+        pname = PITCH_NAMES[pc]
+        fname = KEY_FILE_NAMES[pc]
+
+        # Major key file
+        if pc % 2 == 0:
+            prog, label = prog_maj_pop, "I-V-vi-IV"
+        else:
+            prog, label = prog_maj_cad, "I-IV-V-I"
+        wav_name = f"{fname}_major.wav"
+        write_wav(
+            os.path.join(out_dir, wav_name),
+            render_key_loop(pc, "major", prog, seed=200 + pc),
+        )
+        manifest["files"].append(
+            {
+                "file": wav_name,
+                "kind": "keyed",
+                "expected_tonic": pname,
+                "expected_mode": "major",
+                "progression": label,
+            }
+        )
+        print("wrote key:", wav_name)
+
+        # Minor key file
+        if pc % 2 == 0:
+            prog, label = prog_min_harm, "i-iv-V-i"
+        else:
+            prog, label = prog_min_nat, "i-iv-v-i"
+        wav_name = f"{fname}_minor.wav"
+        write_wav(
+            os.path.join(out_dir, wav_name),
+            render_key_loop(pc, "minor", prog, seed=300 + pc),
+        )
+        manifest["files"].append(
+            {
+                "file": wav_name,
+                "kind": "keyed",
+                "expected_tonic": pname,
+                "expected_mode": "minor",
+                "progression": label,
+            }
+        )
+        print("wrote key:", wav_name)
+
+    # Subharmonic probes (f0/2 layer with odd subharmonic partials under bass)
+    sub_specs = [
+        (
+            "probe_subharmonic_D_minor.wav",
+            2,
+            "minor",
+            prog_min_harm,
+            "D minor i-iv-V-i with f0/2 kargyraa/sub-bass layer; tonic must stay D minor.",
+        ),
+        (
+            "probe_subharmonic_G_major.wav",
+            7,
+            "major",
+            prog_maj_pop,
+            "G major I-V-vi-IV with f0/2 kargyraa/sub-bass layer; tonic must stay G major.",
+        ),
+    ]
+    for wav_name, pc, mode, prog, note in sub_specs:
+        write_wav(
+            os.path.join(out_dir, wav_name),
+            render_key_loop(pc, mode, prog, subharmonic=True, seed=500 + pc),
+        )
+        manifest["files"].append(
+            {
+                "file": wav_name,
+                "kind": "subharmonic",
+                "expected_tonic": PITCH_NAMES[pc],
+                "expected_mode": mode,
+                "notes": note,
+            }
+        )
+        print("wrote key:", wav_name)
+
+    # Atonal, drone, noise, and khoomei probes
+    probe_specs = [
+        (
+            "probe_wholetone.wav",
+            "atonal",
+            None,
+            None,
+            probe_wholetone(),
+            "Whole-tone symmetrical chord loop; must abstain (None).",
+        ),
+        (
+            "probe_chromatic.wav",
+            "atonal",
+            None,
+            None,
+            probe_chromatic(),
+            "Equal-weight 12-tone chromatic loop; must abstain (None).",
+        ),
+        (
+            "probe_noise.wav",
+            "noise",
+            None,
+            None,
+            probe_white_noise(),
+            "White noise; must abstain (None).",
+        ),
+        (
+            "probe_drone_A.wav",
+            "drone",
+            "A",
+            "any",
+            probe_drone_a(),
+            "Pure drone on A2 (110 Hz) with natural overtones; tonic A (major/minor) or None, never an unrelated key.",
+        ),
+        (
+            "probe_khoomei_D.wav",
+            "khoomei",
+            "D",
+            "any",
+            probe_khoomei_d(),
+            "Khoomei-style overtone melody (H8-H13) over fixed D3 drone; tonic must be D.",
+        ),
+    ]
+    for wav_name, kind, tonic, mode, samples, note in probe_specs:
+        write_wav(os.path.join(out_dir, wav_name), samples)
+        manifest["files"].append(
+            {
+                "file": wav_name,
+                "kind": kind,
+                "expected_tonic": tonic,
+                "expected_mode": mode,
+                "notes": note,
+            }
+        )
+        print("wrote key:", wav_name)
+
+    with open(os.path.join(out_dir, "manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=2)
+    print("key manifest:", len(manifest["files"]), "files")
+
+
 if __name__ == "__main__":
-    main()
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if len(sys.argv) > 1 and sys.argv[1] == "--key-only":
+        key_out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(repo_root, "corpus-key")
+        generate_key_corpus(key_out)
+    else:
+        main()
+        if len(sys.argv) == 1:
+            generate_key_corpus(os.path.join(repo_root, "corpus-key"))

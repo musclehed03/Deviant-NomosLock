@@ -4,6 +4,7 @@
 //! clashes. Together they are what make the DJ planner mix like a DJ
 //! instead of just fading like a media player.
 
+use crate::input::PcmBlock;
 use crate::types::Confidence;
 
 /// Pitch classes, C = 0.
@@ -34,6 +35,63 @@ pub enum PitchClass {
     ASharp = 10,
     /// B
     B = 11,
+}
+
+impl PitchClass {
+    /// Convert a semitone index (`0 = C .. 11 = B`, modulo 12) to a [`PitchClass`].
+    pub const fn from_index(idx: usize) -> Self {
+        match idx % 12 {
+            0 => Self::C,
+            1 => Self::CSharp,
+            2 => Self::D,
+            3 => Self::DSharp,
+            4 => Self::E,
+            5 => Self::F,
+            6 => Self::FSharp,
+            7 => Self::G,
+            8 => Self::GSharp,
+            9 => Self::A,
+            10 => Self::ASharp,
+            _ => Self::B,
+        }
+    }
+
+    /// Canonical sharp-spelling pitch-class name (`"C"`, `"C#"`, ..., `"B"`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::C => "C",
+            Self::CSharp => "C#",
+            Self::D => "D",
+            Self::DSharp => "D#",
+            Self::E => "E",
+            Self::F => "F",
+            Self::FSharp => "F#",
+            Self::G => "G",
+            Self::GSharp => "G#",
+            Self::A => "A",
+            Self::ASharp => "A#",
+            Self::B => "B",
+        }
+    }
+}
+
+/// Minimum confidence for a key estimate to be handed to hosts.
+pub const MIN_KEY_CONFIDENCE: f32 = 0.50;
+
+/// Streaming musical key tracker contract, mirroring [`crate::tempo::TempoTracker`].
+///
+/// Feed PCM audio blocks as playback advances and query the current confident
+/// key estimate. Low-confidence, atonal, noisy, or unresolved relative
+/// major/minor audio returns `None` rather than forcing a coin flip.
+pub trait KeyTracker {
+    /// Feed one PCM audio block.
+    fn push_pcm(&mut self, block: &PcmBlock);
+
+    /// Current best musical key estimate, or `None` when not confident.
+    fn estimate(&self) -> Option<MusicalKey>;
+
+    /// Forget accumulated harmonic history (new track).
+    fn reset(&mut self);
 }
 
 /// Mode of a key.

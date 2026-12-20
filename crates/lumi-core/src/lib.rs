@@ -23,6 +23,7 @@ pub mod cue;
 pub mod dj;
 pub mod input;
 pub mod key;
+pub mod key_detector;
 pub mod latency;
 pub mod modulation;
 pub mod onset_tempo;
@@ -32,6 +33,8 @@ pub mod types;
 
 pub use band_analyzer::BandAnalyzer;
 pub use clock::{MusicalPosition, SongClock};
+pub use key::{KeyTracker, Mode, MusicalKey, PitchClass};
+pub use key_detector::{ChromaFrame, ChromaKeyTracker, KeyDecision};
 pub use onset_tempo::{OnsetTempoTracker, TempoDecision};
 pub use tempo::TempoEstimate;
 pub use types::{Confidence, Meter, Seconds};

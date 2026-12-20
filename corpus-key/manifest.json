@@ -1,0 +1,223 @@
+{
+  "sample_rate": 44100,
+  "lead_in_seconds": 0.5,
+  "files": [
+    {
+      "file": "C_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "C",
+      "expected_mode": "major",
+      "progression": "I-V-vi-IV"
+    },
+    {
+      "file": "C_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "C",
+      "expected_mode": "minor",
+      "progression": "i-iv-V-i"
+    },
+    {
+      "file": "Cs_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "C#",
+      "expected_mode": "major",
+      "progression": "I-IV-V-I"
+    },
+    {
+      "file": "Cs_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "C#",
+      "expected_mode": "minor",
+      "progression": "i-iv-v-i"
+    },
+    {
+      "file": "D_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "D",
+      "expected_mode": "major",
+      "progression": "I-V-vi-IV"
+    },
+    {
+      "file": "D_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "D",
+      "expected_mode": "minor",
+      "progression": "i-iv-V-i"
+    },
+    {
+      "file": "Ds_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "D#",
+      "expected_mode": "major",
+      "progression": "I-IV-V-I"
+    },
+    {
+      "file": "Ds_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "D#",
+      "expected_mode": "minor",
+      "progression": "i-iv-v-i"
+    },
+    {
+      "file": "E_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "E",
+      "expected_mode": "major",
+      "progression": "I-V-vi-IV"
+    },
+    {
+      "file": "E_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "E",
+      "expected_mode": "minor",
+      "progression": "i-iv-V-i"
+    },
+    {
+      "file": "F_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "F",
+      "expected_mode": "major",
+      "progression": "I-IV-V-I"
+    },
+    {
+      "file": "F_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "F",
+      "expected_mode": "minor",
+      "progression": "i-iv-v-i"
+    },
+    {
+      "file": "Fs_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "F#",
+      "expected_mode": "major",
+      "progression": "I-V-vi-IV"
+    },
+    {
+      "file": "Fs_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "F#",
+      "expected_mode": "minor",
+      "progression": "i-iv-V-i"
+    },
+    {
+      "file": "G_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "G",
+      "expected_mode": "major",
+      "progression": "I-IV-V-I"
+    },
+    {
+      "file": "G_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "G",
+      "expected_mode": "minor",
+      "progression": "i-iv-v-i"
+    },
+    {
+      "file": "Gs_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "G#",
+      "expected_mode": "major",
+      "progression": "I-V-vi-IV"
+    },
+    {
+      "file": "Gs_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "G#",
+      "expected_mode": "minor",
+      "progression": "i-iv-V-i"
+    },
+    {
+      "file": "A_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "A",
+      "expected_mode": "major",
+      "progression": "I-IV-V-I"
+    },
+    {
+      "file": "A_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "A",
+      "expected_mode": "minor",
+      "progression": "i-iv-v-i"
+    },
+    {
+      "file": "As_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "A#",
+      "expected_mode": "major",
+      "progression": "I-V-vi-IV"
+    },
+    {
+      "file": "As_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "A#",
+      "expected_mode": "minor",
+      "progression": "i-iv-V-i"
+    },
+    {
+      "file": "B_major.wav",
+      "kind": "keyed",
+      "expected_tonic": "B",
+      "expected_mode": "major",
+      "progression": "I-IV-V-I"
+    },
+    {
+      "file": "B_minor.wav",
+      "kind": "keyed",
+      "expected_tonic": "B",
+      "expected_mode": "minor",
+      "progression": "i-iv-v-i"
+    },
+    {
+      "file": "probe_subharmonic_D_minor.wav",
+      "kind": "subharmonic",
+      "expected_tonic": "D",
+      "expected_mode": "minor",
+      "notes": "D minor i-iv-V-i with f0/2 kargyraa/sub-bass layer; tonic must stay D minor."
+    },
+    {
+      "file": "probe_subharmonic_G_major.wav",
+      "kind": "subharmonic",
+      "expected_tonic": "G",
+      "expected_mode": "major",
+      "notes": "G major I-V-vi-IV with f0/2 kargyraa/sub-bass layer; tonic must stay G major."
+    },
+    {
+      "file": "probe_wholetone.wav",
+      "kind": "atonal",
+      "expected_tonic": null,
+      "expected_mode": null,
+      "notes": "Whole-tone symmetrical chord loop; must abstain (None)."
+    },
+    {
+      "file": "probe_chromatic.wav",
+      "kind": "atonal",
+      "expected_tonic": null,
+      "expected_mode": null,
+      "notes": "Equal-weight 12-tone chromatic loop; must abstain (None)."
+    },
+    {
+      "file": "probe_noise.wav",
+      "kind": "noise",
+      "expected_tonic": null,
+      "expected_mode": null,
+      "notes": "White noise; must abstain (None)."
+    },
+    {
+      "file": "probe_drone_A.wav",
+      "kind": "drone",
+      "expected_tonic": "A",
+      "expected_mode": "any",
+      "notes": "Pure drone on A2 (110 Hz) with natural overtones; tonic A (major/minor) or None, never an unrelated key."
+    },
+    {
+      "file": "probe_khoomei_D.wav",
+      "kind": "khoomei",
+      "expected_tonic": "D",
+      "expected_mode": "any",
+      "notes": "Khoomei-style overtone melody (H8-H13) over fixed D3 drone; tonic must be D."
+    }
+  ]
+}
