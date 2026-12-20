@@ -2,5 +2,11 @@
 Cargo.lock
 corpus/*.wav
 corpus-key/*.wav
+corpus-quality/*.wav
+corpus-quality/*.flac
+corpus-quality/*.mp3
 corpus-real/*.mp3
 corpus-real/*.wav
+tools/benchmark/data/
+__pycache__/
+*.pyc
