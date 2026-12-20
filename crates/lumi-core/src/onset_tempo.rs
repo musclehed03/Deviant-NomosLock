@@ -1,5 +1,5 @@
-//! Inter-onset-interval (IOI) histogram tempo tracker and track-level
-//! [`TempoDecision`] layer.
+//! Inter-onset-interval (IOI) histogram tempo tracker, dynamic-programming
+//! (Viterbi) beat tracker, and track-level [`TempoDecision`] layer.
 //!
 //! [`OnsetTempoTracker`] collects kick-lane (lane 0) onsets within a sliding
 //! time window, builds an IOI histogram over 40–240 BPM, scores candidate tempi
@@ -8,11 +8,18 @@
 //! kick lane has too few in-range intervals (e.g. a 3/4 waltz or kickless
 //! breakdown), it falls back to coalesced all-lane onsets.
 //!
-//! [`TempoDecision`] wraps [`OnsetTempoTracker`] to maintain a stable
-//! track-level tempo: it accumulates confidence-and-duration-weighted votes,
-//! applies a slower-period octave bias (1.5x vote-share bar for doubles), holds
-//! the lock across breakdowns (hysteresis), and tracks smooth drift or
-//! sustained mid-track tempo changes.
+//! [`DpBeatTracker`] provides a second, global-path estimation route over a
+//! bounded trailing window (`DP_WINDOW_SECONDS = 16.0 s`) of the existing onset
+//! record (kick/snare/hat lanes + spectral-flux lane). Its Viterbi search over
+//! beat positions spans 40–240 BPM, rewarding onset strength at chosen beats
+//! while penalizing unexplained strong interior onsets and beat-to-beat period
+//! jumps (permitting smooth tempo drift).
+//!
+//! [`TempoDecision`] wraps both [`OnsetTempoTracker`] and [`DpBeatTracker`] to
+//! maintain a stable track-level tempo: either path proposes into the same
+//! confidence-and-duration-weighted vote histogram, slower-period octave bias,
+//! track-level accent-grid level arbitration, and breakdown hysteresis, while
+//! non-metrical disagreement between the two estimators lowers confidence.
 
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
@@ -707,6 +714,895 @@ fn phase_tolerance_cycles(period: Seconds) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// Dynamic-programming (Viterbi) global-path beat tracker
+// ---------------------------------------------------------------------------
+
+/// Bounded trailing window length (seconds) over which [`DpBeatTracker`]
+/// searches for a globally consistent beat path.
+pub const DP_WINDOW_SECONDS: Seconds = 16.0;
+
+/// Minimum elapsed span (seconds) before [`DpBeatTracker`] begins proposing
+/// beat-path estimates. Keeps early-lock latency governed by the fast sliding
+/// window tracker while requiring multi-bar evidence for the global path.
+const DP_MIN_SPAN_SECONDS: Seconds = 6.5;
+
+/// Cadence (seconds) between bounded trailing-window DP solves.
+const DP_REFRESH_INTERVAL: Seconds = 1.0;
+
+/// Maximum trailing silence (seconds) allowed before clearing the DP proposal
+/// so silent breakdowns cannot mint stale votes from prior audio.
+const DP_SILENCE_TIMEOUT: Seconds = 3.0;
+
+/// Internal uniform envelope frame rate (Hz, 20 ms step) used by the Viterbi
+/// DP grid so behavior is invariant to audio sample rate and hop size.
+const DP_GRID_HZ: f64 = 50.0;
+const DP_GRID_DT: Seconds = 1.0 / DP_GRID_HZ;
+
+/// Lag bounds (frames at `DP_GRID_HZ`) spanning `40..=240 BPM`.
+const DP_MIN_LAG: usize = 12; // 250 BPM upper guard
+const DP_MAX_LAG: usize = 75; // 40 BPM lower bound
+const DP_LN_TABLE_LEN: usize = 160;
+
+/// Bounded history caps for O(1) memory footprint inside [`DpBeatTracker`].
+const DP_MAX_STORED_ONSETS: usize = 512;
+const DP_MAX_STORED_FLUX: usize = 2048;
+
+/// Minimum discrete coalesced onset count and onset rate (onsets/s) required
+/// before blending continuous `frame.flux` into the DP onset envelope. Excludes
+/// periodic drone/vibrato/tremolo probes that modulate flux without transient
+/// rhythmic attacks while unlocking spectral flux on dense musical textures.
+const DP_FLUX_MIN_ONSETS: usize = 12;
+const DP_FLUX_MIN_RATE: f64 = 0.80;
+
+/// Lane weights when building the discrete onset envelope (kick, snare/mid, hat).
+const DP_LANE_WEIGHTS: [f64; 3] = [1.0, 0.95, 0.55];
+/// Blend weight for high-pass normalized spectral flux when active.
+const DP_FLUX_BLEND_WEIGHT: f64 = 0.70;
+
+/// Viterbi transition & beat-path objective weights:
+/// - `DP_NOMINAL_PENALTY`: gentle pull toward candidate period `tau` (allows
+///   smooth drift across the trailing window).
+/// - `DP_DRIFT_PENALTY`: strong quadratic log-ratio penalty on beat-to-beat
+///   period jumps `ln(d / prev_p)^2`.
+/// - `DP_ORPHAN_PENALTY`: penalty on unexplained strong interior onset energy
+///   strictly above `DP_ORPHAN_THRESH` between consecutive chosen beats.
+/// - `DP_GHOST_BEAT_PENALTY`: small baseline cost per beat step to penalize
+///   placing beats on silence (suppressing empty 2x subdivisions).
+const DP_NOMINAL_PENALTY: f64 = 3.0;
+const DP_DRIFT_PENALTY: f64 = 18.0;
+const DP_ORPHAN_PENALTY: f64 = 0.22;
+const DP_ORPHAN_THRESH: f64 = 0.35;
+const DP_GHOST_BEAT_PENALTY: f64 = 0.18;
+
+/// Gentle musical-heartland prior parameters used when ranking metrical-family
+/// Viterbi paths.
+const DP_PRIOR_CENTER_BPM: f64 = 108.0;
+const DP_PRIOR_SIGMA: f64 = 0.48;
+const DP_PRIOR_WEIGHT: f64 = 0.25;
+
+/// Fast-tempo even/odd symmetry penalty guarding against 8th-note doubling.
+const DP_EO_PENALTY_MIN_BPM: f64 = 135.0;
+const DP_EO_MIN_SYMMETRY: f64 = 0.65;
+const DP_EO_PENALTY_FACTOR: f64 = 0.80;
+
+/// Acceptance floors for [`DpBeatTracker`] proposals:
+/// rejects rubato/unmetered material (e.g. `Agnus Dei X`, random noise) while
+/// recovering silent-quarter and dense/sparse rhythmic grooves.
+const DP_MIN_RANK: f64 = 0.25;
+const DP_MIN_STABILITY: f64 = 0.50;
+const DP_MIN_AUTOCORR: f64 = 0.16;
+/// Relaxed autocorrelation floor for sparse discrete-only beat paths (zero
+/// flux, high path stability and geometric alignment).
+const DP_SPARSE_DISCRETE_MIN_AC: f64 = 0.11;
+const DP_SPARSE_DISCRETE_MIN_RANK: f64 = 0.30;
+const DP_SPARSE_DISCRETE_MIN_STAB: f64 = 0.78;
+
+/// Relative BPM tolerance within which the window and DP paths are considered
+/// to agree on the same tempo.
+const DP_AGREE_TOLERANCE: f64 = 0.05;
+/// Confidence multiplier applied when the window and DP paths both lock onto
+/// unrelated (non-metrical) periods.
+const DP_DISAGREE_CONF_SCALE: f32 = 0.70;
+/// Mild confidence multiplier when both paths lock onto the same underlying
+/// pulse grid at different metrical levels (`×2`, `×1/2`, `×3/2`, `×2/3`, etc.).
+const DP_METRICAL_CONF_SCALE: f32 = 0.94;
+
+/// Dynamic-programming (Viterbi) beat tracker operating over a bounded trailing
+/// window ([`DP_WINDOW_SECONDS`]) of the existing onset and spectral-flux record.
+///
+/// Forms a second estimation path beside [`OnsetTempoTracker`]: rewards onset
+/// strength at chosen beat times while penalizing unexplained strong onsets
+/// between beats and beat-to-beat period jumps, allowing slow tempo bends
+/// without level flips.
+#[derive(Debug, Clone)]
+pub struct DpBeatTracker {
+    onsets: VecDeque<Onset>,
+    flux_samples: VecDeque<(Seconds, f32)>,
+    first_frame_at: Option<Seconds>,
+    latest_time: Seconds,
+    last_active_at: Option<Seconds>,
+    last_compute_at: Option<Seconds>,
+    current: Option<TempoEstimate>,
+}
+
+impl DpBeatTracker {
+    /// Create a fresh DP beat tracker with empty trailing buffers.
+    pub fn new() -> Self {
+        Self {
+            onsets: VecDeque::with_capacity(DP_MAX_STORED_ONSETS),
+            flux_samples: VecDeque::with_capacity(DP_MAX_STORED_FLUX),
+            first_frame_at: None,
+            latest_time: 0.0,
+            last_active_at: None,
+            last_compute_at: None,
+            current: None,
+        }
+    }
+
+    fn push_onset(&mut self, onset: Onset) {
+        if let Some(last) = self.onsets.back() {
+            if onset.at + 0.060 < last.at {
+                return;
+            }
+        }
+        if self.onsets.len() == DP_MAX_STORED_ONSETS {
+            self.onsets.pop_front();
+        }
+        self.onsets.push_back(onset);
+        if self.last_active_at.is_none_or(|prev| onset.at > prev) {
+            self.last_active_at = Some(onset.at);
+        }
+    }
+
+    fn push_flux(&mut self, at: Seconds, flux: f32) {
+        if let Some(last) = self.flux_samples.back_mut() {
+            if at < last.0 {
+                return;
+            }
+            // Merge ultra-high-rate frames (<10 ms) to keep memory bounded even at 192 kHz.
+            if at - last.0 < 0.010 {
+                if flux > last.1 {
+                    last.1 = flux;
+                }
+                return;
+            }
+        }
+        if self.flux_samples.len() == DP_MAX_STORED_FLUX {
+            self.flux_samples.pop_front();
+        }
+        self.flux_samples.push_back((at, flux));
+        if flux > 0.05 && self.last_active_at.is_none_or(|prev| at > prev) {
+            self.last_active_at = Some(at);
+        }
+    }
+
+    fn prune(&mut self, now: Seconds) {
+        let cutoff = now - DP_WINDOW_SECONDS;
+        while let Some(front) = self.onsets.front() {
+            if front.at < cutoff {
+                self.onsets.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(t, _)) = self.flux_samples.front() {
+            if t < cutoff {
+                self.flux_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn recompute(&mut self) {
+        let now = self.latest_time;
+        self.last_compute_at = Some(now);
+        self.current = dp_estimate_window(&self.onsets, &self.flux_samples, now);
+    }
+}
+
+impl Default for DpBeatTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TempoTracker for DpBeatTracker {
+    fn push(&mut self, frame: &AnalysisFrame) {
+        if self.first_frame_at.is_none() {
+            self.first_frame_at = Some(frame.at);
+        }
+        if frame.at > self.latest_time {
+            self.latest_time = frame.at;
+        }
+        for &onset in &frame.onsets {
+            if onset.at > self.latest_time {
+                self.latest_time = onset.at;
+            }
+            self.push_onset(onset);
+        }
+        if frame.flux > 0.0 || !self.flux_samples.is_empty() {
+            self.push_flux(frame.at, frame.flux);
+        }
+
+        self.prune(self.latest_time);
+
+        // Silence guard: clear stale proposals immediately during breakdowns.
+        if self
+            .last_active_at
+            .is_none_or(|act| self.latest_time - act > DP_SILENCE_TIMEOUT)
+        {
+            self.current = None;
+            return;
+        }
+
+        let origin = self.first_frame_at.unwrap_or(self.latest_time);
+        if self.latest_time - origin < DP_MIN_SPAN_SECONDS {
+            return;
+        }
+
+        let due = self
+            .last_compute_at
+            .is_none_or(|last| self.latest_time - last >= DP_REFRESH_INTERVAL);
+        if due {
+            self.recompute();
+        }
+    }
+
+    fn estimate(&self) -> Option<TempoEstimate> {
+        self.current
+    }
+
+    fn reset(&mut self) {
+        self.onsets.clear();
+        self.flux_samples.clear();
+        self.first_frame_at = None;
+        self.latest_time = 0.0;
+        self.last_active_at = None;
+        self.last_compute_at = None;
+        self.current = None;
+    }
+}
+
+struct DpPathEval {
+    bpm: f64,
+    geom: f64,
+    stab: f64,
+    eo: f64,
+    ibis: Vec<f64>,
+}
+
+fn dp_autocorr(signal: &[f64], max_lag: usize) -> Vec<f64> {
+    let n = signal.len();
+    let mut ac = vec![0.0_f64; max_lag + 1];
+    if n <= DP_MIN_LAG + 2 {
+        return ac;
+    }
+    let mean = signal.iter().sum::<f64>() / (n as f64);
+    let z: Vec<f64> = signal.iter().map(|&v| v - mean).collect();
+    let e0: f64 = z.iter().map(|&v| v * v).sum();
+    if e0 <= 1e-9 {
+        return ac;
+    }
+    let ml = max_lag.min(n / 2);
+    for lag in DP_MIN_LAG..=ml {
+        let mut s = 0.0_f64;
+        for i in 0..(n - lag) {
+            s += z[i] * z[i + lag];
+        }
+        ac[lag] = s / e0;
+    }
+    ac
+}
+
+struct DpEnvelope {
+    t_start: Seconds,
+    env: Vec<f64>,
+    coalesced: Vec<(Seconds, f64)>,
+    use_flux: bool,
+}
+
+fn dp_build_envelope(
+    onsets: &VecDeque<Onset>,
+    flux_samples: &VecDeque<(Seconds, f32)>,
+    t_end: Seconds,
+) -> Option<DpEnvelope> {
+    let earliest_data = onsets
+        .front()
+        .map(|o| o.at)
+        .into_iter()
+        .chain(flux_samples.front().map(|&(t, _)| t))
+        .fold(f64::INFINITY, f64::min);
+    if !earliest_data.is_finite() {
+        return None;
+    }
+    let t_start = (t_end - DP_WINDOW_SECONDS).max(earliest_data.min(t_end));
+    let span = t_end - t_start;
+    if span < 3.5 {
+        return None;
+    }
+    let n = (span * DP_GRID_HZ).round() as usize + 1;
+    if n < DP_MIN_LAG * 4 {
+        return None;
+    }
+
+    let mut disc = vec![0.0_f64; n];
+    let mut win_ons: Vec<(Seconds, f64)> = Vec::with_capacity(onsets.len());
+    for &o in onsets {
+        if o.at >= t_start && o.at <= t_end {
+            let s = f64::from(o.strength);
+            win_ons.push((o.at, s));
+            let pos = (o.at - t_start) * DP_GRID_HZ;
+            let i0 = pos.round() as isize;
+            let lw = DP_LANE_WEIGHTS[usize::from(o.lane).min(2)];
+            let w = s.max(0.05) * lw;
+            for di in -1_isize..=1_isize {
+                let ii = i0 + di;
+                if ii >= 0 && (ii as usize) < n {
+                    let dist = (pos - ii as f64).abs();
+                    let val = w * (1.0 - 0.65 * dist).max(0.0);
+                    if val > disc[ii as usize] {
+                        disc[ii as usize] = val;
+                    }
+                }
+            }
+        }
+    }
+
+    win_ons.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut coal: Vec<(Seconds, f64)> = Vec::with_capacity(win_ons.len());
+    for (t, s) in win_ons {
+        if let Some(last) = coal.last_mut() {
+            if t - last.0 < ALL_LANE_MERGE_SECONDS {
+                if s > last.1 {
+                    last.1 = s;
+                }
+                continue;
+            }
+        }
+        coal.push((t, s));
+    }
+
+    // Gate continuous spectral flux on genuine discrete onset density so
+    // periodic vibrato/tremolo/drone probes without rhythmic attacks stay silent.
+    let mut use_flux = false;
+    let mut flx_hp = vec![0.0_f64; n];
+    if !flux_samples.is_empty()
+        && coal.len() >= DP_FLUX_MIN_ONSETS
+        && (coal.len() as f64 / span) >= DP_FLUX_MIN_RATE
+    {
+        let mut raw = vec![0.0_f64; n];
+        for &(t, flx) in flux_samples {
+            if t >= t_start && t <= t_end && flx > 0.0 {
+                let idx = ((t - t_start) * DP_GRID_HZ).round() as usize;
+                let fv = f64::from(flx);
+                if idx < n && fv > raw[idx] {
+                    raw[idx] = fv;
+                }
+            }
+        }
+        let rad = 12_usize; // ±0.24 s local moving mean
+        let mut ps = vec![0.0_f64; n + 1];
+        for i in 0..n {
+            ps[i + 1] = ps[i] + raw[i];
+        }
+        let mut exc = vec![0.0_f64; n];
+        let mut pos_vals: Vec<f64> = Vec::new();
+        for i in 0..n {
+            let lo = i.saturating_sub(rad);
+            let hi = (i + rad + 1).min(n);
+            let mean = (ps[hi] - ps[lo]) / ((hi - lo) as f64);
+            let v = raw[i] - mean;
+            if v > 0.0 {
+                exc[i] = v;
+                pos_vals.push(v);
+            }
+        }
+        if pos_vals.len() >= 10 {
+            pos_vals.sort_by(|a, b| a.total_cmp(b));
+            let p95 = pos_vals[(95 * (pos_vals.len() - 1)) / 100];
+            if p95 > 1e-5 {
+                use_flux = true;
+                let inv = 1.0 / p95;
+                for i in 0..n {
+                    flx_hp[i] = (exc[i] * inv).min(1.5);
+                }
+            }
+        }
+    }
+
+    let mut env = vec![0.0_f64; n];
+    for i in 0..n {
+        env[i] = if use_flux {
+            let f = DP_FLUX_BLEND_WEIGHT * flx_hp[i];
+            disc[i].max(f) + 0.20 * disc[i].min(f)
+        } else {
+            disc[i]
+        };
+    }
+
+    let mut nz: Vec<f64> = env.iter().copied().filter(|&v| v > 0.02).collect();
+    if nz.len() < MIN_ONSETS {
+        return None;
+    }
+    nz.sort_by(|a, b| a.total_cmp(b));
+    let r85 = nz[(85 * (nz.len() - 1)) / 100];
+    if r85 <= 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / r85;
+    for v in &mut env {
+        *v = (*v * inv).min(1.6);
+    }
+    Some(DpEnvelope {
+        t_start,
+        env,
+        coalesced: coal,
+        use_flux,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dp_run_viterbi(
+    env: &[f64],
+    orphan_ps: &[f64],
+    first_act: usize,
+    last_act: usize,
+    t_start: Seconds,
+    coal: &[(Seconds, f64)],
+    tau_f: f64,
+    ln_tab: &[f64; DP_LN_TABLE_LEN],
+) -> Option<DpPathEval> {
+    let n = env.len();
+    if last_act <= first_act + (2.0 * tau_f) as usize {
+        return None;
+    }
+    let d_min = (0.65 * tau_f).round().max(4.0) as usize;
+    let d_max = ((1.50 * tau_f).round() as usize)
+        .min(n - 1)
+        .min(DP_LN_TABLE_LEN - 1);
+    let guard = (0.14 * tau_f).min(0.055 * DP_GRID_HZ).round().max(1.0) as usize;
+    let start_lim = (first_act + (1.8 * tau_f).round() as usize).min(n);
+    let ln_tau = tau_f.ln();
+
+    let mut score = vec![-1e9_f64; n];
+    let mut back = vec![-1_isize; n];
+    let mut ln_prev_p = vec![ln_tau; n];
+
+    for t in first_act..=last_act {
+        let beat_r = env[t] - DP_GHOST_BEAT_PENALTY;
+        let mut best_s = if t <= start_lim { beat_r } else { -1e9 };
+        let mut best_u = -1_isize;
+        let u_lo = t.saturating_sub(d_max).max(first_act);
+        if t >= d_min {
+            let u_hi = t - d_min;
+            if u_hi >= u_lo {
+                let t_in = t.saturating_sub(guard);
+                for u in u_lo..=u_hi {
+                    let su = score[u];
+                    if su < -1e8 {
+                        continue;
+                    }
+                    let d = t - u;
+                    let ln_d = ln_tab[d];
+                    let ln_nom = ln_d - ln_tau;
+                    let ln_dr = ln_d - ln_prev_p[u];
+                    let u_in = (u + guard + 1).min(n);
+                    let orphan = if t_in > u_in {
+                        orphan_ps[t_in] - orphan_ps[u_in]
+                    } else {
+                        0.0
+                    };
+                    let cand = su + beat_r
+                        - DP_NOMINAL_PENALTY * ln_nom * ln_nom
+                        - DP_DRIFT_PENALTY * ln_dr * ln_dr
+                        - DP_ORPHAN_PENALTY * orphan;
+                    if cand > best_s {
+                        best_s = cand;
+                        best_u = u as isize;
+                    }
+                }
+            }
+        }
+        score[t] = best_s;
+        back[t] = best_u;
+        if best_u >= 0 {
+            ln_prev_p[t] = ln_tab[(t as isize - best_u) as usize];
+        }
+    }
+
+    let end_lo = last_act
+        .saturating_sub((1.5 * tau_f).round() as usize)
+        .max(first_act);
+    let mut best_t = end_lo;
+    for t in end_lo..=last_act {
+        if score[t] > score[best_t] {
+            best_t = t;
+        }
+    }
+    if score[best_t] < -1e8 {
+        return None;
+    }
+
+    let mut beats = Vec::with_capacity(64);
+    let mut cur = best_t as isize;
+    while cur >= 0 {
+        beats.push(cur as usize);
+        cur = back[cur as usize];
+    }
+    beats.reverse();
+    if beats.len() < MIN_ONSETS {
+        return None;
+    }
+
+    // Refine discrete beat indices to continuous sub-frame timestamps via
+    // parabolic interpolation, snapping to the strongest discrete onset within
+    // ±35 ms when present.
+    let mut beat_times = Vec::with_capacity(beats.len());
+    for &b in &beats {
+        let approx_t = t_start + (b as f64) * DP_GRID_DT;
+        let mut sub = b as f64;
+        if b > 0 && b + 1 < n {
+            let (l, c, r) = (env[b - 1], env[b], env[b + 1]);
+            let denom = l - 2.0 * c + r;
+            if denom < -1e-6 && c >= l && c >= r {
+                sub += (0.5 * (l - r) / denom).clamp(-0.5, 0.5);
+            }
+        }
+        let mut refined = t_start + sub * DP_GRID_DT;
+        let mut best_o: Option<(Seconds, f64)> = None;
+        for &(ot, os) in coal {
+            if (ot - approx_t).abs() <= 0.035 && os >= 0.25 && best_o.is_none_or(|bo| os > bo.1) {
+                best_o = Some((ot, os));
+            }
+        }
+        if let Some((ot, _)) = best_o {
+            refined = ot;
+        }
+        beat_times.push(refined);
+    }
+
+    let mut ibis = Vec::with_capacity(beat_times.len().saturating_sub(1));
+    for k in 0..beat_times.len().saturating_sub(1) {
+        let dt = beat_times[k + 1] - beat_times[k];
+        if dt > 0.05 {
+            ibis.push(dt);
+        }
+    }
+    if ibis.len() < 3 {
+        return None;
+    }
+
+    // Measure beat-to-beat smoothness (small on steady beats and smooth tempo
+    // bends; large on irregular rubato jumps).
+    let mut step_sum = 0.0_f64;
+    for k in 0..ibis.len() - 1 {
+        step_sum += (ibis[k + 1] / ibis[k]).ln().abs();
+    }
+    let mean_step = if ibis.len() > 1 {
+        step_sum / ((ibis.len() - 1) as f64)
+    } else {
+        0.0
+    };
+    let stab = (-6.0 * mean_step).exp();
+
+    // Trailing median of up to the last 10 intervals so slow tempo bends track
+    // live while steady grooves stay sub-percent accurate.
+    let tail_start = ibis.len().saturating_sub(10);
+    let mut tail = ibis[tail_start..].to_vec();
+    tail.sort_by(|a, b| a.total_cmp(b));
+    let med_ibi = tail[tail.len() / 2];
+    let bpm = 60.0 / med_ibi;
+    if !(MIN_BPM..=MAX_BPM).contains(&bpm) {
+        return None;
+    }
+
+    let (mut hit_b, mut ev_s, mut ev_n, mut od_s, mut od_n) = (0_usize, 0.0, 0.0, 0.0, 0.0);
+    for (i, &b) in beats.iter().enumerate() {
+        let v = env[b];
+        if v >= 0.30 {
+            hit_b += 1;
+        }
+        if i % 2 == 0 {
+            ev_s += v;
+            ev_n += 1.0;
+        } else {
+            od_s += v;
+            od_n += 1.0;
+        }
+    }
+    let occ = (hit_b as f64) / (beats.len() as f64);
+    let ev_m = if ev_n > 0.0 { ev_s / ev_n } else { 0.0 };
+    let od_m = if od_n > 0.0 { od_s / od_n } else { 0.0 };
+    let eo = if ev_m.max(od_m) > 1e-6 {
+        ev_m.min(od_m) / ev_m.max(od_m)
+    } else {
+        0.0
+    };
+
+    // Recall of strong envelope energy explained within ±min(12%, 50 ms) of beats.
+    let tol_s = (0.12 * med_ibi).min(0.050);
+    let (mut tot_strong, mut on_strong, mut bi) = (0.0_f64, 0.0_f64, 0_usize);
+    for (i, &val) in env.iter().enumerate().take(last_act + 1).skip(first_act) {
+        let e = (val - 0.15).max(0.0);
+        if e <= 0.0 {
+            continue;
+        }
+        tot_strong += e;
+        let ti = t_start + (i as f64) * DP_GRID_DT;
+        while bi + 1 < beat_times.len() && beat_times[bi + 1] < ti {
+            bi += 1;
+        }
+        let d0 = (ti - beat_times[bi]).abs();
+        let d1 = if bi + 1 < beat_times.len() {
+            (beat_times[bi + 1] - ti).abs()
+        } else {
+            f64::INFINITY
+        };
+        let d = d0.min(d1);
+        if d <= tol_s {
+            on_strong += e * (1.0 - 0.5 * d / tol_s);
+        }
+    }
+    let recall = if tot_strong > 1e-6 {
+        on_strong / tot_strong
+    } else {
+        0.0
+    };
+    let geom = (recall * occ).sqrt();
+
+    Some(DpPathEval {
+        bpm,
+        geom,
+        stab,
+        eo,
+        ibis,
+    })
+}
+
+fn dp_estimate_window(
+    onsets: &VecDeque<Onset>,
+    flux_samples: &VecDeque<(Seconds, f32)>,
+    t_end: Seconds,
+) -> Option<TempoEstimate> {
+    let DpEnvelope {
+        t_start,
+        env,
+        coalesced: coal,
+        use_flux,
+    } = dp_build_envelope(onsets, flux_samples, t_end)?;
+    let n = env.len();
+    let first_act = env.iter().position(|&v| v >= 0.25)?;
+    let last_act = env.iter().rposition(|&v| v >= 0.25)?;
+    if ((n - 1 - last_act) as f64) * DP_GRID_DT > DP_SILENCE_TIMEOUT {
+        return None;
+    }
+
+    // 3-tap smoothed envelope for jitter-tolerant periodicity estimation.
+    let mut sm = vec![0.0_f64; n];
+    for i in 0..n {
+        let l = if i > 0 { env[i - 1] } else { 0.0 };
+        let r = if i + 1 < n { env[i + 1] } else { 0.0 };
+        sm[i] = 0.25 * l + 0.50 * env[i] + 0.25 * r;
+    }
+    let max_lag = DP_MAX_LAG.min(n / 2);
+    if max_lag <= DP_MIN_LAG + 1 {
+        return None;
+    }
+    let ac = dp_autocorr(&sm, max_lag);
+    let mid = (first_act + last_act) / 2;
+    let ac_h1 = if mid > first_act + 100 {
+        dp_autocorr(&sm[first_act..mid], max_lag)
+    } else {
+        ac.clone()
+    };
+    let ac_h2 = if last_act > mid + 100 {
+        dp_autocorr(&sm[mid..=last_act], max_lag)
+    } else {
+        ac.clone()
+    };
+
+    let mut peaks: Vec<(f64, f64)> = Vec::new();
+    for lag in (DP_MIN_LAG + 1)..max_lag {
+        let v = ac[lag].max(0.5 * (ac_h1[lag] + ac_h2[lag]));
+        let vl = ac[lag - 1].max(0.5 * (ac_h1[lag - 1] + ac_h2[lag - 1]));
+        let vr = ac[lag + 1].max(0.5 * (ac_h1[lag + 1] + ac_h2[lag + 1]));
+        if v > 0.05 && v >= vl && v >= vr {
+            let d = vl - 2.0 * v + vr;
+            let frac = if d.abs() > 1e-9 {
+                (0.5 * (vl - vr) / d).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            peaks.push((lag as f64 + frac, v));
+        }
+    }
+    peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+    peaks.truncate(4);
+
+    let mut cands: Vec<f64> = Vec::new();
+    for (lag_f, _) in peaks {
+        let base_bpm = 60.0 * DP_GRID_HZ / lag_f;
+        for mult in [0.5, 2.0 / 3.0, 1.0, 1.5, 2.0] {
+            let bpm = base_bpm * mult;
+            if (MIN_BPM..=MAX_BPM).contains(&bpm)
+                && !cands.iter().any(|&c| (bpm - c).abs() / c < 0.025)
+            {
+                cands.push(bpm);
+            }
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+
+    let mut orphan_ps = vec![0.0_f64; n + 1];
+    for i in 0..n {
+        orphan_ps[i + 1] = orphan_ps[i] + (env[i] - DP_ORPHAN_THRESH).max(0.0);
+    }
+
+    let mut ln_tab = [0.0_f64; DP_LN_TABLE_LEN];
+    for (d, slot) in ln_tab.iter_mut().enumerate().skip(1) {
+        *slot = (d as f64).ln();
+    }
+
+    let mut best: Option<(f64, f64, f64, f64)> = None; // (rank, bpm, ac, stab)
+    for bpm in cands {
+        let tau_f = 60.0 * DP_GRID_HZ / bpm;
+        let Some(eval) = dp_run_viterbi(
+            &env, &orphan_ps, first_act, last_act, t_start, &coal, tau_f, &ln_tab,
+        ) else {
+            continue;
+        };
+
+        let mut all_ibis = eval.ibis.clone();
+        all_ibis.sort_by(|a, b| a.total_cmp(b));
+        let all_lag = (all_ibis[all_ibis.len() / 2] * DP_GRID_HZ).round() as usize;
+        let g_ac = if all_lag <= max_lag { ac[all_lag] } else { 0.0 };
+
+        let h_split = eval.ibis.len() / 2;
+        let n1 = h_split.max(1);
+        let n2 = (eval.ibis.len() - h_split).max(1);
+        let l1 = (eval.ibis[..n1].iter().sum::<f64>() / (n1 as f64) * DP_GRID_HZ).round() as usize;
+        let l2 = (eval.ibis[h_split..].iter().sum::<f64>() / (n2 as f64) * DP_GRID_HZ).round()
+            as usize;
+        let local_ac = 0.5
+            * (if l1 <= max_lag { ac_h1[l1] } else { 0.0 }
+                + if l2 <= max_lag { ac_h2[l2] } else { 0.0 });
+        let ac_v = g_ac.max(local_ac);
+
+        let prior = (-0.5 * ((eval.bpm / DP_PRIOR_CENTER_BPM).ln() / DP_PRIOR_SIGMA).powi(2)).exp();
+        let mut rank = eval.geom
+            * (0.55 + 0.45 * ac_v.max(0.0))
+            * eval.stab
+            * ((1.0 - DP_PRIOR_WEIGHT) + DP_PRIOR_WEIGHT * prior);
+        if eval.bpm > DP_EO_PENALTY_MIN_BPM && eval.eo < DP_EO_MIN_SYMMETRY {
+            rank *= DP_EO_PENALTY_FACTOR;
+        }
+        if best.is_none_or(|b| rank > b.0) {
+            best = Some((rank, eval.bpm, ac_v, eval.stab));
+        }
+    }
+
+    let (rank, mut bpm, ac_v, stab) = best?;
+    let ac_ok = ac_v >= DP_MIN_AUTOCORR
+        || (!use_flux
+            && ac_v >= DP_SPARSE_DISCRETE_MIN_AC
+            && rank >= DP_SPARSE_DISCRETE_MIN_RANK
+            && stab >= DP_SPARSE_DISCRETE_MIN_STAB);
+    if rank < DP_MIN_RANK || stab < DP_MIN_STABILITY || !ac_ok {
+        return None;
+    }
+
+    // Mirror OnsetTempoTracker's compound/triplet bar guard: if the DP path
+    // settled on a sub-heartland (<70 BPM) pulse whose onset stream carries
+    // strong 1/3 and 2/3 triplet subdivisions (e.g. a 60 BPM 3/4 bar in a
+    // 180/120 triplet march), lift it into the heartland (~120 BPM).
+    let mut octave_corrected = false;
+    if bpm < HEARTLAND_MIN_BPM && bpm * 2.0 <= MAX_BPM && track_has_triplet_subdivisions(onsets, bpm)
+    {
+        bpm *= 2.0;
+        octave_corrected = true;
+    }
+
+    let norm = ((rank - DP_MIN_RANK) / 0.45).clamp(0.0, 1.0);
+    let conf_f64 = (f64::from(MIN_CONFIDENCE) + 0.38 * norm * stab.clamp(0.5, 1.0))
+        .clamp(f64::from(MIN_CONFIDENCE), 0.95);
+    Some(TempoEstimate {
+        bpm: bpm.clamp(MIN_BPM, MAX_BPM),
+        confidence: Confidence::new(conf_f64 as f32),
+        octave_corrected,
+    })
+}
+
+/// True when `a` and `b` stand in any standard metrical-family relation
+/// (`×1/3`, `×1/2`, `×2/3`, `×3/4`, `×4/3`, `×3/2`, `×2`, `×3`) within tolerance.
+fn is_metrical_family_relation(a: f64, b: f64) -> bool {
+    if b <= 0.0 {
+        return false;
+    }
+    let ratio = a / b;
+    const RELATIVES: [f64; 8] = [
+        1.0 / 3.0,
+        0.5,
+        2.0 / 3.0,
+        0.75,
+        4.0 / 3.0,
+        1.5,
+        2.0,
+        3.0,
+    ];
+    RELATIVES
+        .iter()
+        .any(|&r| (ratio - r).abs() / r <= METRICAL_REL_TOLERANCE)
+}
+
+/// Combine proposals from the sliding-window tracker and the DP beat tracker.
+///
+/// - When only the window path produces an estimate, it proposes directly.
+/// - When only the DP path produces an estimate:
+///   - If unlocked, DP proposes directly into the decision layer's vote,
+///     consensus, and track-level arbitration gates.
+///   - If already locked onto `cur_locked` and DP sits on a metrical-family
+///     relative (`×1/2`, `×2`, `×3/2`, `×2/3`, etc.) of `cur_locked`, DP is
+///     confirming the same pulse grid during a window dropout; hold the
+///     established lock via hysteresis rather than letting dropout alternation
+///     flip metrical level outside track-level level arbitration.
+///   - Otherwise (same tempo / smooth drift or genuine non-metrical tempo
+///     change), DP proposes into `update_locked`.
+/// - When both paths produce estimates and agree within [`DP_AGREE_TOLERANCE`],
+///   the window proposal passes with full confidence.
+/// - When both paths lock onto the same pulse grid at different metrical levels,
+///   confidence is mildly attenuated while track-level arbitration resolves level.
+/// - When both paths lock onto unrelated (non-metrical) periods, disagreement
+///   attenuates confidence by [`DP_DISAGREE_CONF_SCALE`] — dropping marginal
+///   unlocked proposals below [`MIN_CONFIDENCE`] so two arguing estimators do
+///   not force an unwarranted lock.
+fn combine_path_proposals(
+    win: Option<TempoEstimate>,
+    dp: Option<TempoEstimate>,
+    cur_locked: Option<TempoEstimate>,
+) -> Option<TempoEstimate> {
+    match (win, dp) {
+        (Some(w), None) => Some(w),
+        (None, Some(d)) => {
+            if let Some(cur) = cur_locked {
+                let rel = (d.bpm - cur.bpm).abs() / cur.bpm.max(1.0);
+                if rel > DRIFT_TRACK_TOLERANCE && is_metrical_family_relation(d.bpm, cur.bpm) {
+                    return None;
+                }
+            }
+            Some(d)
+        }
+        (None, None) => None,
+        (Some(w), Some(d)) => {
+            let rel = (w.bpm - d.bpm).abs() / w.bpm.max(d.bpm).max(1.0);
+            if rel <= DP_AGREE_TOLERANCE {
+                Some(w)
+            } else if is_metrical_family_relation(w.bpm, d.bpm) {
+                let c = (w.confidence.score() * DP_METRICAL_CONF_SCALE).max(MIN_CONFIDENCE);
+                Some(TempoEstimate {
+                    bpm: w.bpm,
+                    confidence: Confidence::new(c),
+                    octave_corrected: w.octave_corrected,
+                })
+            } else {
+                let lowered = w.confidence.score() * DP_DISAGREE_CONF_SCALE;
+                if cur_locked.is_none() && lowered < MIN_CONFIDENCE {
+                    None
+                } else {
+                    Some(TempoEstimate {
+                        bpm: w.bpm,
+                        confidence: Confidence::new(lowered),
+                        octave_corrected: w.octave_corrected,
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Track-level TempoDecision layer
 // ---------------------------------------------------------------------------
 
@@ -945,20 +1841,23 @@ struct ChallengerState {
     octave_corrected: bool,
 }
 
-/// Track-level tempo decision layer wrapping [`OnsetTempoTracker`].
+/// Track-level tempo decision layer wrapping [`OnsetTempoTracker`] (sliding
+/// window) and [`DpBeatTracker`] (bounded trailing-window Viterbi DP path).
 ///
 /// Accumulates confidence-and-duration-weighted votes across the track,
-/// requires non-diffuse vote consensus before committing an initial lock,
-/// resolves half/double octave ties in favor of the slower period unless the
-/// double holds at least 1.5x the vote share (without halving compound/triplet
-/// grooves into bar-level sub-harmonics), guards metrical-relation transitions
-/// (`×3/2`, `×2/3`, `×4/3`, `×3/4`) with decisive track-level accent-grid
-/// evidence (`>= 1.25×`), holds the established tempo across dropouts
-/// (hysteresis), and tracks both smooth tempo drift and sustained real tempo
-/// changes.
+/// attenuates confidence when the two independent estimators disagree on
+/// unrelated periods, requires non-diffuse vote consensus before committing an
+/// initial lock, resolves half/double octave ties in favor of the slower period
+/// unless the double holds at least 1.5x the vote share (without halving
+/// compound/triplet grooves into bar-level sub-harmonics), guards
+/// metrical-relation transitions (`×3/2`, `×2/3`, `×4/3`, `×3/4`) with decisive
+/// track-level accent-grid evidence (`>= 1.25×`), holds the established tempo
+/// across dropouts (hysteresis), and tracks both smooth tempo drift and
+/// sustained real tempo changes.
 #[derive(Debug, Clone)]
 pub struct TempoDecision {
     tracker: OnsetTempoTracker,
+    dp_tracker: DpBeatTracker,
     first_frame_at: Option<Seconds>,
     last_frame_at: Option<Seconds>,
     votes: [f64; HIST_BINS],
@@ -986,6 +1885,7 @@ impl TempoDecision {
     pub fn new() -> Self {
         Self {
             tracker: OnsetTempoTracker::new(),
+            dp_tracker: DpBeatTracker::new(),
             first_frame_at: None,
             last_frame_at: None,
             votes: [0.0; HIST_BINS],
@@ -1140,6 +2040,11 @@ impl TempoDecision {
         self.tracker.estimate()
     }
 
+    /// Raw estimate from the underlying dynamic-programming beat tracker.
+    pub fn dp_estimate(&self) -> Option<TempoEstimate> {
+        self.dp_tracker.estimate()
+    }
+
     fn record_track_onset(&mut self, onset: Onset) {
         self.record_arb_onset(onset);
         if let Some(last) = self.track_onsets.back_mut() {
@@ -1197,10 +2102,17 @@ impl TempoDecision {
         }
 
         self.tracker.push(frame);
+        self.dp_tracker.push(frame);
 
-        let Some(est) = self.tracker.estimate() else {
-            // Breakdown / dropout hysteresis: hold the established track tempo
-            // and gently decay any uncommitted challenger.
+        let proposal = combine_path_proposals(
+            self.tracker.estimate(),
+            self.dp_tracker.estimate(),
+            self.locked,
+        );
+        let Some(est) = proposal else {
+            // Breakdown / dropout hysteresis (or disputed sub-threshold window
+            // proposal): hold the established track tempo and gently decay any
+            // uncommitted challenger.
             if let Some(ch) = self.challenger.as_mut() {
                 let decay = (-dt / 2.0).exp();
                 ch.duration *= decay;
@@ -1243,9 +2155,10 @@ impl TempoDecision {
         self.maybe_refresh_level_arbitration(frame.at);
     }
 
-    /// Reset all window and track-level state (new track).
+    /// Reset all window, DP, and track-level state (new track).
     pub fn reset(&mut self) {
         self.tracker.reset();
+        self.dp_tracker.reset();
         self.first_frame_at = None;
         self.last_frame_at = None;
         self.votes = [0.0; HIST_BINS];
@@ -2634,5 +3547,281 @@ mod tests {
                 weak_sub.arbitrate_level(80.0)
             );
         }
+    }
+
+    #[test]
+    fn dp_locks_constructed_silent_quarter_when_window_tracker_abstains() {
+        // Kickless sparse 110 BPM beat path (~65% of beats sounded on lane 1
+        // with strength 0.92) accompanied by aperiodic non-repeating lane-2
+        // chatter (golden-ratio Weyl phases across [0.16, 0.84], so clutter
+        // never forms a competing periodic grid or consistent subdivision).
+        // Every 10-second sliding window in `OnsetTempoTracker` falls below
+        // `MIN_CONFIDENCE` (abstains), while the global DP path follows the
+        // strong beat chain cleanly across the bounded trailing window and
+        // proposes it into `TempoDecision`.
+        let period = 60.0 / 110.0;
+        let keep = [
+            true, false, true, true, false, true, true, false, true, true, false, true, true,
+            false, true, true,
+        ];
+        let mut events: Vec<(Seconds, u8, f32)> = Vec::new();
+        for k in 0..48_usize {
+            let bt = 0.5 + (k as f64) * period;
+            if keep[k % keep.len()] {
+                events.push((bt, 1, 0.92));
+            }
+            let p1 = 0.16 + 0.68 * ((k as f64 + 1.0) * 0.618_033_988_7).fract();
+            let p2 = 0.16 + 0.68 * ((k as f64 + 17.0) * 0.754_877_666_2).fract();
+            events.push((bt + p1 * period, 2, 0.62));
+            events.push((bt + p2 * period, 2, 0.58));
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut window_only = OnsetTempoTracker::new();
+        let mut dp_only = DpBeatTracker::new();
+        let mut decision = TempoDecision::new();
+
+        let dt = 0.025;
+        let mut t = 0.0_f64;
+        let mut idx = 0_usize;
+        let mut window_ever_locked = false;
+
+        while t <= 26.5 {
+            let mut frame_onsets = Vec::new();
+            while idx < events.len() && events[idx].0 <= t {
+                let (at, lane, strength) = events[idx];
+                frame_onsets.push(Onset { at, lane, strength });
+                idx += 1;
+            }
+            let frame = AnalysisFrame {
+                at: t,
+                bands: [0.0; 3],
+                rms: 0.0,
+                flux: 0.0,
+                onsets: frame_onsets,
+            };
+            window_only.push(&frame);
+            dp_only.push(&frame);
+            decision.push(&frame);
+            if window_only.estimate().is_some() {
+                window_ever_locked = true;
+            }
+            t += dt;
+        }
+
+        assert!(
+            !window_ever_locked,
+            "constructed silent-quarter stream must abstain in every window of OnsetTempoTracker"
+        );
+        let dp_est = dp_only
+            .estimate()
+            .expect("DpBeatTracker must lock onto the sparse 110 BPM beat path");
+        assert!(
+            (dp_est.bpm - 110.0).abs() <= 1.5,
+            "DP path expected ~110 BPM, got {:.2}",
+            dp_est.bpm
+        );
+        let decided = decision
+            .current()
+            .expect("TempoDecision must lock via DP proposal when window path abstains");
+        assert!(
+            (decided.bpm - 110.0).abs() <= 1.5,
+            "TempoDecision expected ~110 BPM, got {:.2}",
+            decided.bpm
+        );
+    }
+
+    #[test]
+    fn dp_tracks_slow_tempo_drift_without_level_flip() {
+        // Smooth linear tempo bend from 100 BPM -> 124 BPM across 26 seconds.
+        // The Viterbi drift penalty permits gradual tempo bending while
+        // preventing octave/triple level flips.
+        let mut beats: Vec<Seconds> = Vec::new();
+        let mut bt = 0.5_f64;
+        while bt <= 26.0 {
+            beats.push(bt);
+            let bpm = 100.0 + 24.0 * (bt / 26.0);
+            bt += 60.0 / bpm;
+        }
+
+        let mut dp = DpBeatTracker::new();
+        let mut decision = TempoDecision::new();
+        let dt = 0.025;
+        let mut t = 0.0_f64;
+        let mut idx = 0_usize;
+        let mut early_dp: Option<f64> = None;
+        let mut late_dp: Option<f64> = None;
+
+        while t <= 26.0 {
+            let mut frame_onsets = Vec::new();
+            while idx < beats.len() && beats[idx] <= t {
+                frame_onsets.push(Onset {
+                    at: beats[idx],
+                    lane: 0,
+                    strength: 0.85,
+                });
+                idx += 1;
+            }
+            let frame = AnalysisFrame {
+                at: t,
+                bands: [0.0; 3],
+                rms: 0.0,
+                flux: 0.0,
+                onsets: frame_onsets,
+            };
+            dp.push(&frame);
+            decision.push(&frame);
+
+            if let Some(est) = dp.estimate() {
+                assert!(
+                    (96.0..=128.0).contains(&est.bpm),
+                    "DP level-flipped during slow drift at t={t:.2}s: {:.2} BPM",
+                    est.bpm
+                );
+                if t >= 9.0 && early_dp.is_none() {
+                    early_dp = Some(est.bpm);
+                }
+                if t >= 24.0 {
+                    late_dp = Some(est.bpm);
+                }
+            }
+            if let Some(est) = decision.current() {
+                assert!(
+                    (96.0..=128.0).contains(&est.bpm),
+                    "TempoDecision level-flipped during slow drift at t={t:.2}s: {:.2} BPM",
+                    est.bpm
+                );
+            }
+            t += dt;
+        }
+
+        let early = early_dp.expect("expected early DP estimate during drift");
+        let late = late_dp.expect("expected late DP estimate during drift");
+        assert!(
+            late > early + 8.0,
+            "DP must track upward drift smoothly (early={early:.2}, late={late:.2})"
+        );
+        let final_dec = decision.current().expect("expected final decision lock");
+        assert!(
+            final_dec.bpm > 116.0 && final_dec.bpm <= 126.0,
+            "TempoDecision final lock should follow ramp near 124 BPM, got {:.2}",
+            final_dec.bpm
+        );
+    }
+
+    #[test]
+    fn dual_path_disagreement_lowers_confidence_and_blocks_marginal_lock() {
+        let win_strong = TempoEstimate {
+            bpm: 120.0,
+            confidence: Confidence::new(0.85),
+            octave_corrected: false,
+        };
+        let dp_agree = TempoEstimate {
+            bpm: 120.4,
+            confidence: Confidence::new(0.80),
+            octave_corrected: false,
+        };
+        let dp_disagree = TempoEstimate {
+            bpm: 95.0,
+            confidence: Confidence::new(0.75),
+            octave_corrected: false,
+        };
+
+        let agreed = combine_path_proposals(Some(win_strong), Some(dp_agree), Some(win_strong))
+            .expect("agreeing paths must produce proposal");
+        let disagreed =
+            combine_path_proposals(Some(win_strong), Some(dp_disagree), Some(win_strong))
+                .expect("strong locked window proposal stays active with lower confidence");
+        assert!(
+            disagreed.confidence.score() < agreed.confidence.score() - 0.15,
+            "non-metrical disagreement must substantially lower confidence ({:.3} vs {:.3})",
+            disagreed.confidence.score(),
+            agreed.confidence.score()
+        );
+
+        // A marginal unlocked window estimate (0.68 * 0.70 = 0.476 < MIN_CONFIDENCE)
+        // argued against by DP must be withheld rather than forcing a disputed lock.
+        let win_marginal = TempoEstimate {
+            bpm: 120.0,
+            confidence: Confidence::new(0.68),
+            octave_corrected: false,
+        };
+        assert!(
+            combine_path_proposals(Some(win_marginal), Some(dp_disagree), None).is_none(),
+            "marginal unlocked proposal disputed by DP must not pass confidence gate"
+        );
+
+        // End-to-end TempoDecision check: locked confidence under non-metrical
+        // disagreement decays strictly below the agreeing baseline.
+        let mut agreed_dec = TempoDecision::new();
+        let mut disagreed_dec = TempoDecision::new();
+        let dt = 0.025;
+        let mut t = 0.0_f64;
+        let mut next_beat = 0.5_f64;
+        while t <= 12.0 {
+            let frame = if t >= next_beat {
+                next_beat += 0.5;
+                frame_with_onset(t, 0, 0.90)
+            } else {
+                empty_frame(t)
+            };
+            agreed_dec.push(&frame);
+            disagreed_dec.push(&frame);
+            t += dt;
+        }
+        // Inject sustained non-metrical DP disagreement on `disagreed_dec` while
+        // keeping the exact same window stream on both trackers.
+        for _ in 0..80 {
+            let frame = if t >= next_beat {
+                next_beat += 0.5;
+                frame_with_onset(t, 0, 0.90)
+            } else {
+                empty_frame(t)
+            };
+            agreed_dec.push(&frame);
+            // Force DP disagreement on the second instance for each frame.
+            disagreed_dec.dp_tracker.last_compute_at = Some(t + 10.0);
+            disagreed_dec.dp_tracker.current = Some(dp_disagree);
+            disagreed_dec.push(&frame);
+            t += dt;
+        }
+        let c_agree = agreed_dec.current().unwrap().confidence.score();
+        let c_disagree = disagreed_dec.current().unwrap().confidence.score();
+        assert!(
+            c_disagree < c_agree - 0.10,
+            "TempoDecision confidence must drop under DP disagreement ({c_disagree:.3} vs {c_agree:.3})"
+        );
+    }
+
+    #[test]
+    fn dp_abstains_on_irregular_onsets_and_clears_on_silence() {
+        let mut dp = DpBeatTracker::new();
+        let irregular = [
+            0.31, 0.89, 1.94, 2.41, 3.77, 4.18, 5.83, 6.42, 7.11, 8.95, 9.63, 11.42, 12.09, 13.88,
+            14.71, 16.54,
+        ];
+        for &t in &irregular {
+            dp.push(&frame_with_onset(t, 0, 0.75));
+        }
+        assert!(
+            dp.estimate().is_none(),
+            "irregular onsets must abstain in DpBeatTracker, got {:?}",
+            dp.estimate()
+        );
+
+        // Steady stream locks, then >DP_SILENCE_TIMEOUT silence clears proposal.
+        dp.reset();
+        for i in 0..24 {
+            dp.push(&frame_with_onset(0.5 + (i as f64) * 0.5, 0, 0.90));
+        }
+        assert!(
+            dp.estimate().is_some(),
+            "steady 120 BPM stream must lock in DpBeatTracker"
+        );
+        dp.push(&empty_frame(16.5));
+        assert!(
+            dp.estimate().is_none(),
+            "DP proposal must clear after trailing silence exceeds DP_SILENCE_TIMEOUT"
+        );
     }
 }
