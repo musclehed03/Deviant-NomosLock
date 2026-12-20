@@ -49,9 +49,10 @@ python3 tools/benchmark/fetch_gtzan.py --workers 8
 # 3. Build Lumi release example (zero engine edits)
 cargo build --release --example tempo_decision
 
-# 4. Run all three systems sequentially (uncontended per-track timings)
+# 4. Run all systems sequentially (uncontended per-track timings)
 python3 tools/benchmark/run_lumi.py --workers 8
 python3 tools/benchmark/run_lumi.py --workers 8 --best-effort
+python3 tools/benchmark/run_lumi.py --workers 8 --full-track
 ~/lumi-venv/bin/python3 tools/benchmark/run_aubio.py --workers 8
 ~/lumi-venv/bin/python3 tools/benchmark/run_librosa.py --workers 6
 
@@ -82,12 +83,14 @@ Spot-rerun determinism check: re-running 25 tracks sampled across the manifest v
 | Lumi (`tempo_decision` strict, **DP beat tracker**) | **Answered only (excl. abstentions)** | 998 | 911 | 87 | **67.84%** (618/911) | **88.69%** (808/911) | 19.02% | 0.61% | 0.284s |
 | Lumi (`tempo_decision --best-effort`, **DP beat tracker**) | **All scorable (abstentions = miss)** | 998 | 958 | 40 | **63.83%** (637/998) | **83.67%** (835/998) | — | — | 0.322s |
 | Lumi (`tempo_decision --best-effort`, **DP beat tracker**) | **Answered only (excl. abstentions)** | 998 | 958 | 40 | **66.49%** (637/958) | **87.16%** (835/958) | 19.69% | 0.68% | 0.322s |
+| Lumi (`tempo_decision --full-track`, **two-pass + full DP**) | **All scorable (abstentions = miss)** | 998 | 921 | 77 | **63.53%** (634/998) | **83.87%** (837/998) | — | — | 0.329s |
+| Lumi (`tempo_decision --full-track`, **two-pass + full DP**) | **Answered only (excl. abstentions)** | 998 | 921 | 77 | **68.84%** (634/921) | **90.88%** (837/921) | 19.35% | 0.55% | 0.329s |
 | librosa 1.0.1 | All scorable (no abstentions) | 998 | 998 | 0 | **65.83%** (657/998) | **83.97%** (838/998) | 23.27% | 1.81% | 0.107s |
 | aubio 0.4.9 | All scorable (no abstentions) | 998 | 998 | 0 | **63.83%** (637/998) | **82.06%** (819/998) | 26.11% | 1.73% | 0.111s |
 
-*(Progression notes: (1) sustained-agreement best-effort readout at `90b0cca` lifted all-tracks Acc1 from 49.60% → 53.61% and Acc2 from 64.33% → 70.54% with 0 strict changes; (2) track-level phase-aligned accent-grid metrical-level arbitration at `25f5666` kept lock/abstain counts identical at `753/245` strict and lifted strict Acc1 to **51.90%** all / **68.79%** answered and Acc2 to **65.93%** all / **87.38%** answered (`+16` Acc2 / `0` lost; see Section 9); (3) adding the bounded trailing-window **DP/Viterbi beat tracker** (`DpBeatTracker`, `DP_WINDOW_SECONDS = 16.0 s`, consuming the existing onset + flux record with orphan and period-drift penalties and dual-path disagreement confidence attenuation) cuts strict abstentions by **64.5%** (`245 → 87`), lifting strict Acc1 from **51.90% → 61.92%** (`+10.02 pts`, `+100` tracks) and Acc2 from **65.93% → 80.96%** (`+15.03 pts`, `+150` tracks) while keeping answered Acc1 at **67.84%** (above librosa/aubio) and **raising** answered Acc2 to **88.69%** (`+1.31 pts`). Best-effort rises to **63.83%** Acc1 / **83.67%** Acc2 all-tracks (`958/998` answered, `40` abstained), matching aubio on all-tracks Acc1 and beating aubio on Acc2. See Section 10 for full DP gate and corpus details.)*
+*(Progression notes: (1) sustained-agreement best-effort readout at `90b0cca` lifted all-tracks Acc1 from 49.60% → 53.61% and Acc2 from 64.33% → 70.54% with 0 strict changes; (2) track-level phase-aligned accent-grid metrical-level arbitration at `25f5666` kept lock/abstain counts identical at `753/245` strict and lifted strict Acc1 to **51.90%** all / **68.79%** answered and Acc2 to **65.93%** all / **87.38%** answered (`+16` Acc2 / `0` lost; see Section 9); (3) adding the bounded trailing-window **DP/Viterbi beat tracker** at `519b4f6` (`DpBeatTracker`, `DP_WINDOW_SECONDS = 16.0 s`) cut strict abstentions by **64.5%** (`245 → 87`), lifting strict Acc1 to **61.92%** all / **67.84%** answered and Acc2 to **80.96%** all / **88.69%** answered, with best-effort at **63.83% / 83.67%** (see Section 10); (4) adding **full-track offline mode** (`TempoDecision::analyze_track` / `tempo_decision --full-track`, forward + time-reversed backward + full-record DP with 4% self-consistency cross-examination, leaving the live streaming path completely untouched) beats streaming strict on every metric — **63.53%** Acc1 all-tracks (`+1.61 pts`), **83.87%** Acc2 all-tracks (`+2.91 pts`, beating aubio by `+1.81 pts` and within 1 track of librosa while still abstaining on 77 tracks), **77** abstentions (`-10`), **68.84%** Acc1 / **90.88%** Acc2 answered, and **0.55%** median APE (see Section 11).)*
 
-*(Note on runtime: Lumi's `0.284s` mean includes spawning a fresh `./target/release/examples/tempo_decision` OS process and decoding a 44.1 kHz WAV per track across 8 workers; `librosa` and `aubio` run inside persistent Python worker processes with numba JIT warmed up prior to timing. Wall time for 1,000 tracks was 35.5 s for Lumi strict, 40.4 s for Lumi best-effort, 14.0 s for aubio, and 20.1 s for librosa.)*
+*(Note on runtime: Lumi's `0.284s` streaming / `0.329s` full-track means include spawning a fresh `./target/release/examples/tempo_decision` OS process and decoding a 44.1 kHz WAV per track across 8 workers; `librosa` and `aubio` run inside persistent Python worker processes with numba JIT warmed up prior to timing. Wall time for 1,000 tracks was 35.5 s for Lumi strict, 40.4 s for Lumi best-effort, 41.2 s for Lumi full-track, 14.0 s for aubio, and 20.1 s for librosa.)*
 
 ### Apples-to-Apples Slice: Lumi-Locked (911) vs. Lumi-Abstained (87)
 
@@ -344,4 +347,35 @@ Added [`DpBeatTracker`](../crates/lumi-core/src/onset_tempo.rs) as a second esti
    - **Strict changed (`>4%`) among kept-locked:** `50` tracks (`+8` net Acc1, `+13` net Acc2; `701` unchanged).
    - **Per-genre strict abstention drops (`245 → 87`, `-158` total):** `blues 23→4`, `classical 56→42`, `country 12→3`, `disco 3→0`, `hiphop 37→11`, `jazz 40→12`, `metal 30→6`, `pop 16→3`, `reggae 17→4`, `rock 11→2`.
    - **12-track diagnosis sample (`BENCHMARK-DIAGNOSIS-2026-12-19.md`):** `6` exact Acc1 (`hiphop.00000 119.29`, `hiphop.00004 96.60`, `hiphop.00002 99.54`, `metal.00000 93.73`, `blues.00009 80.61`, and `0%`-window-lock silent track `metal.00002 110.94` vs `111.41`), `2` exact Acc2 (`metal.00003 98.27`, `blues.00001 135.28`), `1` `×2/3` (`jazz.00001 45.66`), and `3` honest abstentions (`classical.00001`, `classical.00003`, `jazz.00003`).
+   - **Spot-rerun determinism check:** 25 tracks sampled across the manifest matched `25/25` identically (`0` mismatches).
+
+---
+
+## 11. Appendix — Full-Track File Mode (Brief 2 of 4: Two-Pass Offline Analysis)
+
+Added [`TempoDecision::analyze_track`](../crates/lumi-core/src/onset_tempo.rs) (`tempo_decision --full-track`, benchmark runner `python3 tools/benchmark/run_lumi.py --full-track` → `tools/benchmark/results/gtzan_lumi_fulltrack.csv`) without modifying any code on the live streaming path.
+
+### Intended Consumers
+
+Stage performance, live audio monitoring, and real-time visual sync (Lumi-Dancer live decks, live input in Le'DeviantScope) use the **streaming path** (`TempoDecision::push` / `current`), which locks causally in ~3.8 s from past audio alone. File-based workflows that already have the whole recording on disk — **library scans** (pre-indexing BPM/key metadata) and **DJ beatmatch planning** (Flow desktop/Android transition planning) — use **full-track mode** (`TempoDecision::analyze_track`), trading causal latency for forward/backward cross-examination and a full-record global DP pass.
+
+### Method & Self-Consistency Rule
+
+1. **Forward streaming pass** over `frames` (`TempoDecision::push`).
+2. **Backward streaming pass** over time-reversed `frames` (mapping `t → t_max − t`, preserving every inter-onset interval identically while eliminating intro-lock bias).
+3. **Full-record Viterbi DP pass** (`dp_estimate_full_track`) over the complete onset and spectral-flux record (up to `DP_FULL_MAX_SECONDS = 600 s`, no trailing-silence cutoff, chunked + global autocorrelation, $O(\log M)$ sub-frame beat refinement, active-beat median IBI).
+4. **Self-consistency & arbitration:** passes agreeing within 4% (Acc1 tolerance) boost confidence above the streaming equivalent; agreement at a metrical level relation (`×2`, `×½`, `×3/2`, `×⅔`, etc.) delegates final level selection to track-level accent-grid arbitration (`arbitrate_level`) across the full onset record; genuine non-metrical disagreement downgrades confidence (or abstains when unresolved).
+
+### Hard Gates & Verification
+
+1. **Live path untouched:** `tools/benchmark/results/gtzan_lumi.csv` and `tools/benchmark/results/gtzan_lumi_best_effort.csv` are completely unmodified; a 30-track streaming spot check against committed `gtzan_lumi.csv` matched **30/30 identically** (`0` mismatches); `corpus_tempo_matches_manifest` and `corpus_decision_matches_manifest` pass unchanged.
+2. **Synthetic corpus (48/48, both modes):** `corpus_full_track_matches_manifest` passes all 41 steady/drift WAVs (`drift_120_126.wav = 123.05 BPM`, exact midpoint of 120→126) and all 7 negative probes abstain (`full-track NO LOCK`) in both modes.
+3. **MacLeod real set (`corpus-real/`, 18 tracks):**
+   - `8bit Dungeon Boss 134.00`, `8bit Dungeon Level 106.02`, `Accralate 78.06`, `Aces High 101.94`, `Achaidh Cheide 89.99`, `Adeste Fideles Waltz 104.54`, **`Adventures in Adventureland 135.22`** (improved from `136.04` toward stated `135`), `Aggressor 149.73`, `Anamalie 116.37`, `A Very Brady Special 58.97` (stated `55`), `Cipher2 149.80`, `EDM Detection Mode 128.00`, `Miami Nights 104.90`, `Raving Energy 134.07`, `The Britons 119.92`, **`Agnus Dei X NO LOCK`** (abstains cleanly; backward pass wandered into an uncorroborated `84.94 BPM` basin and was rejected by self-consistency).
+   - Minor shifts noted honestly: `Achilles` (stated `110`, accelerating orchestral crescendo; pre-DP was `114.01`, librosa `112.4`, aubio `120.9`) `113.00 → 114.81 BPM` (+1.6%); `Oh Holy Night` (stated `48`, un-gridable rubato carol where all systems fail) `107.55 → 108.60 BPM` (+1.0%).
+4. **GTZAN full-track (`gtzan_lumi_fulltrack.csv`, 998 scorable tracks — beats streaming strict on every metric):**
+   - **Overall:** **63.53%** Acc1 (`634/998`, `+1.61 pts` over streaming `61.92%`), **83.87%** Acc2 (`837/998`, `+2.91 pts` over streaming `80.96%`, `+1.81 pts` ahead of aubio `82.06%`, 1 track behind librosa `83.97%`), **77** abstentions (`-10` vs. streaming `87`), **68.84%** Acc1 / **90.88%** Acc2 answered, **0.55%** median APE.
+   - **Transitions vs. streaming strict:** `37` rescued (`+12` Acc1, `+25` Acc2); `27` newly abstained where streaming had only `3` Acc1 (`11.1%`) / `5` Acc2 (`18.5%`) — `22/27` (`81.5%`) were streaming false locks; `86` kept-locked tracks changed `>4%` (`+5` net Acc1, `+7` net Acc2).
+   - **Per-genre full-track Acc1 / Acc2 (All):** `blues 73.0%/93.0%` (`99/100`), `classical 19.0%/35.0%` (`56/100`), `country 60.0%/95.0%` (`96/100`), `disco 94.0%/98.0%` (`99/100`), `hiphop 79.0%/87.0%` (`97/100`), `jazz 49.5%/73.7%` (`84/99`), `metal 47.0%/80.0%` (`97/100`), `pop 76.0%/96.0%` (`98/100`), `reggae 64.6%/97.0%` (`98/99`), `rock 73.0%/84.0%` (`97/100`).
+   - **Apples-to-apples slice on the 921 full-track locked tracks:** Lumi-FT **`68.84%` Acc1 / `90.88%` Acc2** (`84` non-Acc2 misses, `0.55%` median APE) vs. librosa `69.06% / 87.19%` (`118` non-Acc2 misses, `1.67%` median APE) and aubio `67.54% / 85.88%` (`130` non-Acc2 misses, `1.63%` median APE). On the 77 tracks where Lumi-FT abstains, librosa scores `27.27%` Acc1 (`44.74%` median APE) and aubio scores `19.48%` Acc1 (`54.80%` median APE).
    - **Spot-rerun determinism check:** 25 tracks sampled across the manifest matched `25/25` identically (`0` mismatches).

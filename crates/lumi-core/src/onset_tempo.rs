@@ -2961,6 +2961,1005 @@ impl TempoTracker for TempoDecision {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Offline full-track two-pass + full-record DP analysis
+// ---------------------------------------------------------------------------
+
+/// Self-consistency agreement tolerance (4%, matching Gouyon et al. Acc1).
+const FULL_TRACK_AGREE_TOL: f64 = 0.04;
+
+/// Maximum duration (seconds) fed into the full-record Viterbi DP buffer so
+/// offline memory stays bounded even on multi-hour DJ recordings.
+const DP_FULL_MAX_SECONDS: Seconds = 600.0;
+
+/// Minimum full-record DP rank and autocorrelation floors. Slightly below the
+/// 16-second trailing-window floors because evaluating a single continuous path
+/// across an entire 30–300 s track naturally averages over quiet intros and
+/// breakdowns while integrating 2×–10× more beat cycles.
+const DP_FULL_MIN_RANK: f64 = 0.21;
+const DP_FULL_MIN_AUTOCORR: f64 = 0.14;
+
+/// Minimum full-record DP confidence required to lock when neither causal
+/// streaming pass locked and neither best-effort pass corroborated it.
+const DP_FULL_SOLO_MIN_CONF: f32 = 0.61;
+
+/// Confidence excess compression factor applied when forward and backward
+/// passes genuinely disagree and full-record DP forms a 2-of-3 majority
+/// (strictly lowers confidence below the winning pass and below agreeing locks).
+const FULL_TRACK_FWD_BWD_DISAGREE_EXCESS: f32 = 0.45;
+
+/// Confidence downgrade multiplier when one causal pass locks and full-record
+/// DP genuinely disagrees (while the opposite causal pass abstained).
+const FULL_TRACK_SINGLE_DP_DISAGREE_SCALE: f32 = 0.68;
+
+/// Confidence deduction when forward and backward agree while full-record DP
+/// genuinely disagrees (visibly lowers confidence without discarding a verified
+/// two-direction agreement).
+const FULL_TRACK_DP_DISSENT_DEDUCTION: f32 = 0.04;
+
+/// Confidence downgrade multiplier for an uncorroborated single-direction lock
+/// (opposite direction abstained and full-record DP abstained).
+const FULL_TRACK_UNCORROBORATED_SCALE: f32 = 0.78;
+
+#[derive(Debug, Clone, Copy)]
+struct StreamingPassSummary {
+    bpm: f64,
+    confidence: f32,
+    coverage: f64,
+    octave_corrected: bool,
+}
+
+fn full_track_bpms_agree(a: f64, b: f64) -> bool {
+    let denom = a.max(b).max(1.0);
+    (a - b).abs() / denom <= FULL_TRACK_AGREE_TOL
+}
+
+fn full_track_bpms_level_related(a: f64, b: f64) -> bool {
+    if b <= 0.0 {
+        return false;
+    }
+    let ratio = a / b;
+    const RELATIVES: [f64; 8] = [
+        1.0 / 3.0,
+        0.5,
+        2.0 / 3.0,
+        0.75,
+        4.0 / 3.0,
+        1.5,
+        2.0,
+        3.0,
+    ];
+    RELATIVES
+        .iter()
+        .any(|&r| (ratio - r).abs() / r <= FULL_TRACK_AGREE_TOL)
+}
+
+fn full_track_bpms_compatible(a: f64, b: f64) -> bool {
+    full_track_bpms_agree(a, b) || full_track_bpms_level_related(a, b)
+}
+
+fn run_streaming_pass(
+    frames: &[AnalysisFrame],
+) -> (
+    TempoDecision,
+    Option<StreamingPassSummary>,
+    Option<BestEffortEstimate>,
+) {
+    let mut decision = TempoDecision::new();
+    let mut locked_bpms: Vec<f64> = Vec::new();
+    let mut locked_confs: Vec<f32> = Vec::new();
+    let mut any_octave_corrected = false;
+
+    for frame in frames {
+        decision.push(frame);
+        if let Some(base) = decision.base_locked() {
+            locked_bpms.push(base.bpm);
+            locked_confs.push(base.confidence.score());
+            any_octave_corrected |= base.octave_corrected;
+        }
+    }
+
+    let summary = if locked_bpms.is_empty() {
+        None
+    } else {
+        locked_bpms.sort_by(|a, b| a.total_cmp(b));
+        locked_confs.sort_by(|a, b| a.total_cmp(b));
+        let bpm = locked_bpms[locked_bpms.len() / 2];
+        let confidence = locked_confs[locked_confs.len() / 2];
+        let coverage = (locked_bpms.len() as f64) / (frames.len().max(1) as f64);
+        Some(StreamingPassSummary {
+            bpm,
+            confidence,
+            coverage,
+            octave_corrected: any_octave_corrected,
+        })
+    };
+
+    let best_effort = if summary.is_none() {
+        match decision.best_effort() {
+            Some(TempoReadout::BestEffort(be)) => Some(be),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    (decision, summary, best_effort)
+}
+
+/// Time-reverse a complete track's [`AnalysisFrame`] sequence so the causal
+/// tracker can cross-examine it backwards from outro to intro with exact
+/// preservation of every inter-onset interval.
+fn reverse_analysis_frames(frames: &[AnalysisFrame]) -> Vec<AnalysisFrame> {
+    let mut t_max = 0.0_f64;
+    for f in frames {
+        if f.at > t_max {
+            t_max = f.at;
+        }
+        for o in &f.onsets {
+            if o.at > t_max {
+                t_max = o.at;
+            }
+        }
+    }
+
+    let mut rev = Vec::with_capacity(frames.len());
+    for f in frames.iter().rev() {
+        let mut rev_onsets: Vec<Onset> = f
+            .onsets
+            .iter()
+            .rev()
+            .map(|o| Onset {
+                at: (t_max - o.at).max(0.0),
+                lane: o.lane,
+                strength: o.strength,
+            })
+            .collect();
+        rev_onsets.sort_by(|a, b| a.at.total_cmp(&b.at));
+        rev.push(AnalysisFrame {
+            at: (t_max - f.at).max(0.0),
+            bands: f.bands,
+            rms: f.rms,
+            flux: f.flux,
+            onsets: rev_onsets,
+        });
+    }
+    rev
+}
+
+/// Build the full-record 50 Hz onset + spectral-flux envelope over all
+/// `frames` (capped symmetrically to [`DP_FULL_MAX_SECONDS`] for multi-hour
+/// recordings).
+fn dp_build_full_envelope(frames: &[AnalysisFrame]) -> Option<(DpEnvelope, VecDeque<Onset>)> {
+    let mut t_min = f64::INFINITY;
+    let mut t_max = f64::NEG_INFINITY;
+    for f in frames {
+        t_min = t_min.min(f.at);
+        t_max = t_max.max(f.at);
+        for o in &f.onsets {
+            t_min = t_min.min(o.at);
+            t_max = t_max.max(o.at);
+        }
+    }
+    if !t_min.is_finite() || !t_max.is_finite() {
+        return None;
+    }
+
+    let (t_start, t_end) = if t_max - t_min > DP_FULL_MAX_SECONDS {
+        let mid = 0.5 * (t_min + t_max);
+        (
+            mid - 0.5 * DP_FULL_MAX_SECONDS,
+            mid + 0.5 * DP_FULL_MAX_SECONDS,
+        )
+    } else {
+        (t_min, t_max)
+    };
+    let span = t_end - t_start;
+    if span < 3.5 {
+        return None;
+    }
+    let n = (span * DP_GRID_HZ).round() as usize + 1;
+    if n < DP_MIN_LAG * 4 {
+        return None;
+    }
+
+    let mut disc = vec![0.0_f64; n];
+    let mut raw_onsets: Vec<Onset> = Vec::new();
+    let mut any_flux = false;
+
+    for f in frames {
+        if f.at >= t_start && f.at <= t_end && f.flux > 0.0 {
+            any_flux = true;
+        }
+        for &o in &f.onsets {
+            if o.at >= t_start && o.at <= t_end {
+                raw_onsets.push(o);
+                let pos = (o.at - t_start) * DP_GRID_HZ;
+                let i0 = pos.round() as isize;
+                let lw = DP_LANE_WEIGHTS[usize::from(o.lane).min(2)];
+                let w = f64::from(o.strength).max(0.05) * lw;
+                for di in -1_isize..=1_isize {
+                    let ii = i0 + di;
+                    if ii >= 0 && (ii as usize) < n {
+                        let dist = (pos - ii as f64).abs();
+                        let val = w * (1.0 - 0.65 * dist).max(0.0);
+                        if val > disc[ii as usize] {
+                            disc[ii as usize] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    raw_onsets.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let mut coal: Vec<(Seconds, f64)> = Vec::with_capacity(raw_onsets.len());
+    let mut coal_deque: VecDeque<Onset> = VecDeque::with_capacity(raw_onsets.len().min(4096));
+    for o in &raw_onsets {
+        let s = f64::from(o.strength);
+        if let Some(last) = coal.last_mut() {
+            if o.at - last.0 < ALL_LANE_MERGE_SECONDS {
+                if s > last.1 {
+                    last.1 = s;
+                    if let Some(ld) = coal_deque.back_mut() {
+                        ld.strength = o.strength;
+                    }
+                }
+                continue;
+            }
+        }
+        coal.push((o.at, s));
+        if coal_deque.len() < 4096 {
+            coal_deque.push_back(*o);
+        }
+    }
+
+    // Same discrete onset-density safety gate as the live DP path so periodic
+    // vibrato/tremolo/drone probes without transient attacks stay silent.
+    let mut use_flux = false;
+    let mut flx_hp = vec![0.0_f64; n];
+    if any_flux
+        && coal.len() >= DP_FLUX_MIN_ONSETS
+        && (coal.len() as f64 / span) >= DP_FLUX_MIN_RATE
+    {
+        let mut raw = vec![0.0_f64; n];
+        for f in frames {
+            if f.at >= t_start && f.at <= t_end && f.flux > 0.0 {
+                let idx = ((f.at - t_start) * DP_GRID_HZ).round() as usize;
+                let fv = f64::from(f.flux);
+                if idx < n && fv > raw[idx] {
+                    raw[idx] = fv;
+                }
+            }
+        }
+        let rad = 12_usize; // ±0.24 s local moving mean
+        let mut ps = vec![0.0_f64; n + 1];
+        for i in 0..n {
+            ps[i + 1] = ps[i] + raw[i];
+        }
+        let mut exc = vec![0.0_f64; n];
+        let mut pos_vals: Vec<f64> = Vec::new();
+        for i in 0..n {
+            let lo = i.saturating_sub(rad);
+            let hi = (i + rad + 1).min(n);
+            let mean = (ps[hi] - ps[lo]) / ((hi - lo) as f64);
+            let v = raw[i] - mean;
+            if v > 0.0 {
+                exc[i] = v;
+                pos_vals.push(v);
+            }
+        }
+        if pos_vals.len() >= 10 {
+            pos_vals.sort_by(|a, b| a.total_cmp(b));
+            let p95 = pos_vals[(95 * (pos_vals.len() - 1)) / 100];
+            if p95 > 1e-5 {
+                use_flux = true;
+                let inv = 1.0 / p95;
+                for i in 0..n {
+                    flx_hp[i] = (exc[i] * inv).min(1.5);
+                }
+            }
+        }
+    }
+
+    let mut env = vec![0.0_f64; n];
+    for i in 0..n {
+        env[i] = if use_flux {
+            let f = DP_FLUX_BLEND_WEIGHT * flx_hp[i];
+            disc[i].max(f) + 0.20 * disc[i].min(f)
+        } else {
+            disc[i]
+        };
+    }
+
+    let mut nz: Vec<f64> = env.iter().copied().filter(|&v| v > 0.02).collect();
+    if nz.len() < MIN_ONSETS {
+        return None;
+    }
+    nz.sort_by(|a, b| a.total_cmp(b));
+    let r85 = nz[(85 * (nz.len() - 1)) / 100];
+    if r85 <= 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / r85;
+    for v in &mut env {
+        *v = (*v * inv).min(1.6);
+    }
+
+    Some((
+        DpEnvelope {
+            t_start,
+            env,
+            coalesced: coal,
+            use_flux,
+        },
+        coal_deque,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dp_run_viterbi_full(
+    env: &[f64],
+    orphan_ps: &[f64],
+    first_act: usize,
+    last_act: usize,
+    t_start: Seconds,
+    coal: &[(Seconds, f64)],
+    tau_f: f64,
+    ln_tab: &[f64; DP_LN_TABLE_LEN],
+) -> Option<DpPathEval> {
+    let n = env.len();
+    if last_act <= first_act + (2.0 * tau_f) as usize {
+        return None;
+    }
+    let d_min = (0.65 * tau_f).round().max(4.0) as usize;
+    let d_max = ((1.50 * tau_f).round() as usize)
+        .min(n - 1)
+        .min(DP_LN_TABLE_LEN - 1);
+    let guard = (0.14 * tau_f).min(0.055 * DP_GRID_HZ).round().max(1.0) as usize;
+    let start_lim = (first_act + (1.8 * tau_f).round() as usize).min(n);
+    let ln_tau = tau_f.ln();
+
+    let mut score = vec![-1e9_f64; n];
+    let mut back = vec![-1_isize; n];
+    let mut ln_prev_p = vec![ln_tau; n];
+
+    for t in first_act..=last_act {
+        let beat_r = env[t] - DP_GHOST_BEAT_PENALTY;
+        let mut best_s = if t <= start_lim { beat_r } else { -1e9 };
+        let mut best_u = -1_isize;
+        let u_lo = t.saturating_sub(d_max).max(first_act);
+        if t >= d_min {
+            let u_hi = t - d_min;
+            if u_hi >= u_lo {
+                let t_in = t.saturating_sub(guard);
+                for u in u_lo..=u_hi {
+                    let su = score[u];
+                    if su < -1e8 {
+                        continue;
+                    }
+                    let d = t - u;
+                    let ln_d = ln_tab[d];
+                    let ln_nom = ln_d - ln_tau;
+                    let ln_dr = ln_d - ln_prev_p[u];
+                    let u_in = (u + guard + 1).min(n);
+                    let orphan = if t_in > u_in {
+                        orphan_ps[t_in] - orphan_ps[u_in]
+                    } else {
+                        0.0
+                    };
+                    let cand = su + beat_r
+                        - DP_NOMINAL_PENALTY * ln_nom * ln_nom
+                        - DP_DRIFT_PENALTY * ln_dr * ln_dr
+                        - DP_ORPHAN_PENALTY * orphan;
+                    if cand > best_s {
+                        best_s = cand;
+                        best_u = u as isize;
+                    }
+                }
+            }
+        }
+        score[t] = best_s;
+        back[t] = best_u;
+        if best_u >= 0 {
+            ln_prev_p[t] = ln_tab[(t as isize - best_u) as usize];
+        }
+    }
+
+    let end_lo = last_act
+        .saturating_sub((1.5 * tau_f).round() as usize)
+        .max(first_act);
+    let mut best_t = end_lo;
+    for t in end_lo..=last_act {
+        if score[t] > score[best_t] {
+            best_t = t;
+        }
+    }
+    if score[best_t] < -1e8 {
+        return None;
+    }
+
+    let mut beats = Vec::with_capacity(256);
+    let mut cur = best_t as isize;
+    while cur >= 0 {
+        beats.push(cur as usize);
+        cur = back[cur as usize];
+    }
+    beats.reverse();
+    if beats.len() < MIN_ONSETS {
+        return None;
+    }
+
+    // O(log M) binary-searched sub-frame beat refinement across the full track.
+    let mut beat_times = Vec::with_capacity(beats.len());
+    for &b in &beats {
+        let approx_t = t_start + (b as f64) * DP_GRID_DT;
+        let mut sub = b as f64;
+        if b > 0 && b + 1 < n {
+            let (l, c, r) = (env[b - 1], env[b], env[b + 1]);
+            let denom = l - 2.0 * c + r;
+            if denom < -1e-6 && c >= l && c >= r {
+                sub += (0.5 * (l - r) / denom).clamp(-0.5, 0.5);
+            }
+        }
+        let mut refined = t_start + sub * DP_GRID_DT;
+        let start_idx = coal.partition_point(|&(ot, _)| ot < approx_t - 0.035);
+        let mut best_o: Option<(Seconds, f64)> = None;
+        for &(ot, os) in &coal[start_idx..] {
+            if ot > approx_t + 0.035 {
+                break;
+            }
+            if os >= 0.25 && best_o.is_none_or(|bo| os > bo.1) {
+                best_o = Some((ot, os));
+            }
+        }
+        if let Some((ot, _)) = best_o {
+            refined = ot;
+        }
+        beat_times.push(refined);
+    }
+
+    let mut ibis = Vec::with_capacity(beat_times.len().saturating_sub(1));
+    let mut active_ibis = Vec::with_capacity(beat_times.len().saturating_sub(1));
+    for k in 0..beat_times.len().saturating_sub(1) {
+        let dt = beat_times[k + 1] - beat_times[k];
+        if dt > 0.05 {
+            ibis.push(dt);
+            if env[beats[k]] >= 0.20 || env[beats[k + 1]] >= 0.20 {
+                active_ibis.push(dt);
+            }
+        }
+    }
+    if ibis.len() < 3 {
+        return None;
+    }
+
+    let mut step_sum = 0.0_f64;
+    for k in 0..ibis.len() - 1 {
+        step_sum += (ibis[k + 1] / ibis[k]).ln().abs();
+    }
+    let mean_step = if ibis.len() > 1 {
+        step_sum / ((ibis.len() - 1) as f64)
+    } else {
+        0.0
+    };
+    let stab = (-6.0 * mean_step).exp();
+
+    // Full-track median of active IBIs (immune to fade-out ritardandos and
+    // silent mid-song breakdowns).
+    let mut med_src = if active_ibis.len() >= 3 {
+        active_ibis
+    } else {
+        ibis.clone()
+    };
+    med_src.sort_by(|a, b| a.total_cmp(b));
+    let med_ibi = med_src[med_src.len() / 2];
+    let bpm = 60.0 / med_ibi;
+    if !(MIN_BPM..=MAX_BPM).contains(&bpm) {
+        return None;
+    }
+
+    let (mut hit_b, mut ev_s, mut ev_n, mut od_s, mut od_n) = (0_usize, 0.0, 0.0, 0.0, 0.0);
+    for (i, &b) in beats.iter().enumerate() {
+        let v = env[b];
+        if v >= 0.30 {
+            hit_b += 1;
+        }
+        if i % 2 == 0 {
+            ev_s += v;
+            ev_n += 1.0;
+        } else {
+            od_s += v;
+            od_n += 1.0;
+        }
+    }
+    let occ = (hit_b as f64) / (beats.len() as f64);
+    let ev_m = if ev_n > 0.0 { ev_s / ev_n } else { 0.0 };
+    let od_m = if od_n > 0.0 { od_s / od_n } else { 0.0 };
+    let eo = if ev_m.max(od_m) > 1e-6 {
+        ev_m.min(od_m) / ev_m.max(od_m)
+    } else {
+        0.0
+    };
+
+    let tol_s = (0.12 * med_ibi).min(0.050);
+    let (mut tot_strong, mut on_strong, mut bi) = (0.0_f64, 0.0_f64, 0_usize);
+    for (i, &val) in env.iter().enumerate().take(last_act + 1).skip(first_act) {
+        let e = (val - 0.15).max(0.0);
+        if e <= 0.0 {
+            continue;
+        }
+        tot_strong += e;
+        let ti = t_start + (i as f64) * DP_GRID_DT;
+        while bi + 1 < beat_times.len() && beat_times[bi + 1] < ti {
+            bi += 1;
+        }
+        let d0 = (ti - beat_times[bi]).abs();
+        let d1 = if bi + 1 < beat_times.len() {
+            (beat_times[bi + 1] - ti).abs()
+        } else {
+            f64::INFINITY
+        };
+        let d = d0.min(d1);
+        if d <= tol_s {
+            on_strong += e * (1.0 - 0.5 * d / tol_s);
+        }
+    }
+    let recall = if tot_strong > 1e-6 {
+        on_strong / tot_strong
+    } else {
+        0.0
+    };
+    let geom = (recall * occ).sqrt();
+
+    Some(DpPathEval {
+        bpm,
+        geom,
+        stab,
+        eo,
+        ibis,
+    })
+}
+
+/// Global Viterbi DP beat-path estimate over the complete track record (no
+/// trailing-window truncation and no trailing-silence cutoff).
+fn dp_estimate_full_track(frames: &[AnalysisFrame]) -> Option<TempoEstimate> {
+    let (
+        DpEnvelope {
+            t_start,
+            env,
+            coalesced: coal,
+            use_flux,
+        },
+        coal_deque,
+    ) = dp_build_full_envelope(frames)?;
+    let n = env.len();
+    let first_act = env.iter().position(|&v| v >= 0.25)?;
+    let last_act = env.iter().rposition(|&v| v >= 0.25)?;
+    let act_len = last_act.saturating_sub(first_act) + 1;
+    if act_len < DP_MIN_LAG * 4 {
+        return None;
+    }
+
+    let mut sm = vec![0.0_f64; n];
+    for i in 0..n {
+        let l = if i > 0 { env[i - 1] } else { 0.0 };
+        let r = if i + 1 < n { env[i + 1] } else { 0.0 };
+        sm[i] = 0.25 * l + 0.50 * env[i] + 0.25 * r;
+    }
+    let max_lag = DP_MAX_LAG.min(act_len / 2);
+    if max_lag <= DP_MIN_LAG + 1 {
+        return None;
+    }
+    let ac = dp_autocorr(&sm[first_act..=last_act], max_lag);
+
+    // Chunked local autocorrelation (~15 s chunks, 2..=16 chunks) preserves
+    // periodicity across mid-song breakdowns, phase resets, and smooth drift.
+    let num_chunks = ((act_len as f64) / (15.0 * DP_GRID_HZ))
+        .round()
+        .clamp(2.0, 16.0) as usize;
+    let chunk_size = act_len / num_chunks;
+    let mut ac_local = vec![0.0_f64; max_lag + 1];
+    if chunk_size >= 150 {
+        let mut used_chunks = 0_usize;
+        for c in 0..num_chunks {
+            let cs = first_act + c * chunk_size;
+            let ce = if c + 1 == num_chunks {
+                last_act + 1
+            } else {
+                (cs + chunk_size).min(last_act + 1)
+            };
+            let slice = &sm[cs..ce];
+            let energy: f64 = slice.iter().map(|&v| v * v).sum();
+            if energy > 1.0 {
+                let cac = dp_autocorr(slice, max_lag);
+                for lag in DP_MIN_LAG..=max_lag {
+                    ac_local[lag] += cac[lag];
+                }
+                used_chunks += 1;
+            }
+        }
+        if used_chunks > 0 {
+            let inv = 1.0 / (used_chunks as f64);
+            for slot in &mut ac_local[DP_MIN_LAG..=max_lag] {
+                *slot *= inv;
+            }
+        } else {
+            ac_local = ac.clone();
+        }
+    } else {
+        ac_local = ac.clone();
+    }
+
+    let mut peaks: Vec<(f64, f64)> = Vec::new();
+    for lag in (DP_MIN_LAG + 1)..max_lag {
+        let v = ac[lag].max(ac_local[lag]);
+        let vl = ac[lag - 1].max(ac_local[lag - 1]);
+        let vr = ac[lag + 1].max(ac_local[lag + 1]);
+        if v > 0.05 && v >= vl && v >= vr {
+            let d = vl - 2.0 * v + vr;
+            let frac = if d.abs() > 1e-9 {
+                (0.5 * (vl - vr) / d).clamp(-0.5, 0.5)
+            } else {
+                0.0
+            };
+            peaks.push((lag as f64 + frac, v));
+        }
+    }
+    peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+    peaks.truncate(5);
+
+    let mut cands: Vec<f64> = Vec::new();
+    for (lag_f, _) in peaks {
+        let base_bpm = 60.0 * DP_GRID_HZ / lag_f;
+        for mult in [0.5, 2.0 / 3.0, 1.0, 1.5, 2.0] {
+            let bpm = base_bpm * mult;
+            if (MIN_BPM..=MAX_BPM).contains(&bpm)
+                && !cands.iter().any(|&c| (bpm - c).abs() / c < 0.025)
+            {
+                cands.push(bpm);
+            }
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+
+    let mut orphan_ps = vec![0.0_f64; n + 1];
+    for i in 0..n {
+        orphan_ps[i + 1] = orphan_ps[i] + (env[i] - DP_ORPHAN_THRESH).max(0.0);
+    }
+
+    let mut ln_tab = [0.0_f64; DP_LN_TABLE_LEN];
+    for (d, slot) in ln_tab.iter_mut().enumerate().skip(1) {
+        *slot = (d as f64).ln();
+    }
+
+    let mut best: Option<(f64, f64, f64, f64)> = None;
+    for bpm in cands {
+        let tau_f = 60.0 * DP_GRID_HZ / bpm;
+        let Some(eval) = dp_run_viterbi_full(
+            &env, &orphan_ps, first_act, last_act, t_start, &coal, tau_f, &ln_tab,
+        ) else {
+            continue;
+        };
+
+        let lag = (60.0 * DP_GRID_HZ / eval.bpm).round() as usize;
+        let ac_v = if lag <= max_lag {
+            ac[lag].max(ac_local[lag])
+        } else {
+            0.0
+        };
+
+        let prior = (-0.5 * ((eval.bpm / DP_PRIOR_CENTER_BPM).ln() / DP_PRIOR_SIGMA).powi(2)).exp();
+        let mut rank = eval.geom
+            * (0.55 + 0.45 * ac_v.max(0.0))
+            * eval.stab
+            * ((1.0 - DP_PRIOR_WEIGHT) + DP_PRIOR_WEIGHT * prior);
+        if eval.bpm > DP_EO_PENALTY_MIN_BPM && eval.eo < DP_EO_MIN_SYMMETRY {
+            rank *= DP_EO_PENALTY_FACTOR;
+        }
+        if best.is_none_or(|b| rank > b.0) {
+            best = Some((rank, eval.bpm, ac_v, eval.stab));
+        }
+    }
+
+    let (rank, mut bpm, ac_v, stab) = best?;
+    let ac_ok = ac_v >= DP_FULL_MIN_AUTOCORR
+        || (!use_flux
+            && ac_v >= DP_SPARSE_DISCRETE_MIN_AC
+            && rank >= DP_SPARSE_DISCRETE_MIN_RANK
+            && stab >= DP_SPARSE_DISCRETE_MIN_STAB);
+    if rank < DP_FULL_MIN_RANK || stab < DP_MIN_STABILITY || !ac_ok {
+        return None;
+    }
+
+    let mut octave_corrected = false;
+    if bpm < HEARTLAND_MIN_BPM
+        && bpm * 2.0 <= MAX_BPM
+        && track_has_triplet_subdivisions(&coal_deque, bpm)
+    {
+        bpm *= 2.0;
+        octave_corrected = true;
+    }
+
+    let norm = ((rank - DP_FULL_MIN_RANK) / 0.45).clamp(0.0, 1.0);
+    let conf_f64 = (f64::from(MIN_CONFIDENCE) + 0.35 * norm * stab.clamp(0.5, 1.0))
+        .clamp(f64::from(MIN_CONFIDENCE), 0.95);
+    Some(TempoEstimate {
+        bpm: bpm.clamp(MIN_BPM, MAX_BPM),
+        confidence: Confidence::new(conf_f64 as f32),
+        octave_corrected,
+    })
+}
+
+/// Reconcile the forward streaming pass, backward streaming pass, and
+/// full-record DP pass under the full-track self-consistency rule.
+///
+/// Returns `(base_bpm, confidence, octave_corrected)` prior to track-level
+/// accent-grid level arbitration, or `None` when the passes fail
+/// self-consistency or fall below [`MIN_CONFIDENCE`].
+fn reconcile_full_track_passes(
+    fwd: Option<StreamingPassSummary>,
+    bwd: Option<StreamingPassSummary>,
+    dp_full: Option<TempoEstimate>,
+    fwd_be: Option<BestEffortEstimate>,
+    bwd_be: Option<BestEffortEstimate>,
+) -> Option<(f64, Confidence, bool)> {
+    let make_out = |bpm: f64, conf: f32, oct: bool| -> Option<(f64, Confidence, bool)> {
+        if conf < MIN_CONFIDENCE {
+            None
+        } else {
+            Some((bpm.clamp(MIN_BPM, MAX_BPM), Confidence::new(conf.min(0.99)), oct))
+        }
+    };
+
+    match (fwd, bwd) {
+        // Case 1: Both forward and backward streaming passes locked.
+        (Some(f), Some(b)) => {
+            if full_track_bpms_agree(f.bpm, b.bpm) {
+                // Forward & backward agree within 4% (Acc1 tolerance).
+                let wf = f.coverage * f64::from(f.confidence);
+                let wb = b.coverage * f64::from(b.confidence);
+                let w_sum = (wf + wb).max(1e-6);
+                let mid_bpm = (f.bpm * wf + b.bpm * wb) / w_sum;
+                let base_conf = f.confidence.max(b.confidence);
+                let oct = f.octave_corrected || b.octave_corrected;
+
+                match dp_full {
+                    Some(d) if full_track_bpms_agree(d.bpm, mid_bpm) => {
+                        // Triple exact agreement: boost confidence above streaming.
+                        let mut vals = [f.bpm, b.bpm, d.bpm];
+                        vals.sort_by(|x, y| x.total_cmp(y));
+                        let conf = (base_conf.max(d.confidence.score()) + 0.05).min(0.99);
+                        make_out(vals[1], conf, oct || d.octave_corrected)
+                    }
+                    Some(d) if full_track_bpms_level_related(d.bpm, mid_bpm) => {
+                        let conf = (base_conf + 0.03).min(0.98);
+                        make_out(mid_bpm, conf, oct)
+                    }
+                    None => {
+                        let conf = (base_conf + 0.03).min(0.98);
+                        make_out(mid_bpm, conf, oct)
+                    }
+                    Some(_) => {
+                        // Full-record DP genuinely disagrees with the agreeing
+                        // fwd/bwd pair: downgrade confidence without throwing
+                        // away a two-direction agreement.
+                        let conf = (f.confidence.min(b.confidence) - FULL_TRACK_DP_DISSENT_DEDUCTION)
+                            .max(MIN_CONFIDENCE);
+                        make_out(mid_bpm, conf, oct)
+                    }
+                }
+            } else if full_track_bpms_level_related(f.bpm, b.bpm) {
+                // Forward & backward agree on the same pulse grid at a metrical
+                // level relation (×2, ×1/2, ×3/2, ×2/3...); pick the stronger
+                // causal pass as incumbent and defer final level choice to
+                // track-level accent-grid arbitration as today.
+                let base_conf = f.confidence.max(b.confidence);
+                let pick = if f.coverage * f64::from(f.confidence)
+                    >= b.coverage * f64::from(b.confidence)
+                {
+                    f
+                } else {
+                    b
+                };
+                match dp_full {
+                    Some(d)
+                        if !full_track_bpms_compatible(d.bpm, f.bpm)
+                            && !full_track_bpms_compatible(d.bpm, b.bpm) =>
+                    {
+                        let conf = (f.confidence.min(b.confidence) - FULL_TRACK_DP_DISSENT_DEDUCTION)
+                            .max(MIN_CONFIDENCE);
+                        make_out(pick.bpm, conf, true)
+                    }
+                    Some(d) => {
+                        let conf = (base_conf.max(d.confidence.score()) + 0.03).min(0.98);
+                        make_out(pick.bpm, conf, true)
+                    }
+                    None => {
+                        let conf = (base_conf + 0.02).min(0.97);
+                        make_out(pick.bpm, conf, true)
+                    }
+                }
+            } else {
+                // Genuine forward/backward disagreement on unrelated periods!
+                // Abstain unless full-record DP bridges both (gentle drift just
+                // over 4%) or forms a 2-of-3 majority, and strictly downgrade
+                // confidence relative to agreeing locks.
+                let d = dp_full?;
+                let d_matches_f = full_track_bpms_compatible(d.bpm, f.bpm);
+                let d_matches_b = full_track_bpms_compatible(d.bpm, b.bpm);
+                if d_matches_f && d_matches_b {
+                    // Full-record DP bridges mild drift between fwd and bwd.
+                    let bpm = if full_track_bpms_agree(d.bpm, f.bpm)
+                        && full_track_bpms_agree(d.bpm, b.bpm)
+                    {
+                        d.bpm
+                    } else if full_track_bpms_agree(d.bpm, f.bpm) {
+                        0.5 * (f.bpm + d.bpm)
+                    } else if full_track_bpms_agree(d.bpm, b.bpm) {
+                        0.5 * (b.bpm + d.bpm)
+                    } else {
+                        0.5 * (f.bpm + b.bpm)
+                    };
+                    let raw = f.confidence.min(b.confidence).min(d.confidence.score());
+                    let conf = (raw - 0.02).max(MIN_CONFIDENCE);
+                    make_out(bpm, conf, f.octave_corrected || b.octave_corrected)
+                } else if d_matches_f || d_matches_b {
+                    // 2-of-3 majority with 1 genuine causal dissenter: compress
+                    // excess confidence above MIN_CONFIDENCE so the readout is
+                    // strictly downgraded below streaming/agreement confidence.
+                    let winner = if d_matches_f { f } else { b };
+                    let bpm = if full_track_bpms_agree(d.bpm, winner.bpm) {
+                        0.5 * (winner.bpm + d.bpm)
+                    } else {
+                        winner.bpm
+                    };
+                    let raw = winner.confidence.min(d.confidence.score());
+                    let conf =
+                        MIN_CONFIDENCE + FULL_TRACK_FWD_BWD_DISAGREE_EXCESS * (raw - MIN_CONFIDENCE).max(0.0);
+                    make_out(bpm, conf, winner.octave_corrected)
+                } else {
+                    None
+                }
+            }
+        }
+
+        // Case 2: Exactly one causal direction locked, the other abstained.
+        (Some(one), None) | (None, Some(one)) => {
+            let other_be = if fwd.is_some() { bwd_be } else { fwd_be };
+            match dp_full {
+                Some(d) if full_track_bpms_agree(one.bpm, d.bpm) => {
+                    let conf = 0.5 * (one.confidence + d.confidence.score());
+                    make_out(
+                        0.5 * (one.bpm + d.bpm),
+                        conf,
+                        one.octave_corrected || d.octave_corrected,
+                    )
+                }
+                Some(d) if full_track_bpms_level_related(one.bpm, d.bpm) => {
+                    let bpm = if other_be.is_some_and(|be| full_track_bpms_agree(be.bpm, d.bpm)) {
+                        d.bpm
+                    } else {
+                        one.bpm
+                    };
+                    let conf = 0.5 * (one.confidence + d.confidence.score());
+                    make_out(bpm, conf, true)
+                }
+                Some(d) => {
+                    // Single causal lock genuinely disagrees with full-record DP.
+                    // If the opposite direction's best-effort corroborates DP,
+                    // DP + best-effort form a 2-pass majority at downgraded
+                    // confidence; otherwise downgrade the single causal lock.
+                    if other_be.is_some_and(|be| full_track_bpms_compatible(d.bpm, be.bpm)) {
+                        let conf = MIN_CONFIDENCE
+                            + 0.40 * (d.confidence.score() - MIN_CONFIDENCE).max(0.0);
+                        make_out(d.bpm, conf, d.octave_corrected)
+                    } else {
+                        let conf = one.confidence * FULL_TRACK_SINGLE_DP_DISAGREE_SCALE;
+                        make_out(one.bpm, conf, one.octave_corrected)
+                    }
+                }
+                None => {
+                    if other_be.is_some_and(|be| full_track_bpms_compatible(one.bpm, be.bpm)) {
+                        let conf = (one.confidence * 0.92).max(MIN_CONFIDENCE);
+                        make_out(one.bpm, conf, one.octave_corrected)
+                    } else {
+                        let conf = one.confidence * FULL_TRACK_UNCORROBORATED_SCALE;
+                        make_out(one.bpm, conf, one.octave_corrected)
+                    }
+                }
+            }
+        }
+
+        // Case 3: Neither causal streaming direction strict-locked.
+        (None, None) => {
+            if let Some(d) = dp_full {
+                let be_corroborates = fwd_be
+                    .is_some_and(|be| full_track_bpms_compatible(d.bpm, be.bpm))
+                    || bwd_be.is_some_and(|be| full_track_bpms_compatible(d.bpm, be.bpm));
+                if be_corroborates {
+                    make_out(d.bpm, d.confidence.score(), d.octave_corrected)
+                } else if d.confidence.score() >= DP_FULL_SOLO_MIN_CONF {
+                    make_out(
+                        d.bpm,
+                        (d.confidence.score() * 0.92).max(MIN_CONFIDENCE),
+                        d.octave_corrected,
+                    )
+                } else {
+                    None
+                }
+            } else if let (Some(fb), Some(bb)) = (fwd_be, bwd_be) {
+                // Both causal directions independently found recurring evidence
+                // for the same pulse grid across the track.
+                if full_track_bpms_compatible(fb.bpm, bb.bpm)
+                    && fb.recurring_windows.min(bb.recurring_windows) >= 2
+                {
+                    let bpm = if full_track_bpms_agree(fb.bpm, bb.bpm) {
+                        0.5 * (fb.bpm + bb.bpm)
+                    } else if fb.confidence.score() >= bb.confidence.score() {
+                        fb.bpm
+                    } else {
+                        bb.bpm
+                    };
+                    make_out(bpm, MIN_CONFIDENCE, fb.octave_corrected || bb.octave_corrected)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl TempoDecision {
+    /// Offline full-track tempo analysis for file-based consumers (library
+    /// scans, DJ beatmatch planning).
+    ///
+    /// Unlike the causal live path ([`Self::push`] / [`Self::current`]), this
+    /// inspects the entire track record via three cross-examined passes:
+    /// 1. Forward pass over `frames`.
+    /// 2. Backward pass over time-reversed `frames` (preserving all IOIs).
+    /// 3. Global Viterbi DP beat-path search over the complete onset and
+    ///    spectral-flux record rather than a 16-second trailing window.
+    ///
+    /// Enforces self-consistency across passes: agreement within 4% boosts
+    /// confidence; agreement at a metrical level relation (`×2`, `×1/2`,
+    /// `×3/2`, `×2/3`, etc.) delegates level selection to track-level
+    /// accent-grid arbitration; genuine non-metrical disagreement downgrades
+    /// confidence or abstains (`None`).
+    ///
+    /// Leaves the live streaming path completely untouched.
+    pub fn analyze_track(frames: &[AnalysisFrame]) -> Option<TempoEstimate> {
+        if frames.is_empty() {
+            return None;
+        }
+
+        let (mut fwd_dec, fwd_sum, fwd_be) = run_streaming_pass(frames);
+        let rev_frames = reverse_analysis_frames(frames);
+        let (_bwd_dec, bwd_sum, bwd_be) = run_streaming_pass(&rev_frames);
+        let dp_full = dp_estimate_full_track(frames);
+
+        let (base_bpm, confidence, oct) =
+            reconcile_full_track_passes(fwd_sum, bwd_sum, dp_full, fwd_be, bwd_be)?;
+
+        // Evaluate track-level accent-grid metrical-level arbitration across the
+        // complete accumulated onset record of the track.
+        fwd_dec.section_start_at = 0.0;
+        let arb_ratio = fwd_dec.arbitrate_level(base_bpm);
+        let final_bpm = (base_bpm * arb_ratio).clamp(MIN_BPM, MAX_BPM);
+        let final_oct = oct || (arb_ratio - 1.0).abs() > 1e-6;
+
+        Some(TempoEstimate {
+            bpm: final_bpm,
+            confidence,
+            octave_corrected: final_oct,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3822,6 +4821,159 @@ mod tests {
         assert!(
             dp.estimate().is_none(),
             "DP proposal must clear after trailing silence exceeds DP_SILENCE_TIMEOUT"
+        );
+    }
+
+    #[test]
+    fn full_track_agreement_locks_with_confidence_at_least_streaming() {
+        // Steady 120 BPM kick track across 24 seconds: forward, backward, and
+        // full-record DP all agree within 4%, so `analyze_track` must lock at
+        // 120 BPM with confidence >= the streaming equivalent.
+        let mut frames = Vec::new();
+        let dt = 0.025;
+        let mut t = 0.0_f64;
+        let mut next_beat = 0.5_f64;
+        while t <= 24.0 {
+            if t >= next_beat {
+                frames.push(frame_with_onset(t, 0, 0.85));
+                next_beat += 0.5;
+            } else {
+                frames.push(empty_frame(t));
+            }
+            t += dt;
+        }
+
+        let mut streaming = TempoDecision::new();
+        let mut stream_confs = Vec::new();
+        for f in &frames {
+            streaming.push(f);
+            if let Some(est) = streaming.current() {
+                stream_confs.push(est.confidence.score());
+            }
+        }
+        let stream_final = streaming.current().expect("streaming must lock at 120 BPM");
+        stream_confs.sort_by(|a, b| a.total_cmp(b));
+        let stream_median_conf = stream_confs[stream_confs.len() / 2];
+
+        let full = TempoDecision::analyze_track(&frames)
+            .expect("full-track analysis must lock on agreeing 120 BPM track");
+        assert!(
+            (full.bpm - 120.0).abs() <= 0.5,
+            "expected ~120 BPM, got {:.2}",
+            full.bpm
+        );
+        assert!(
+            full.confidence.score() >= stream_median_conf
+                && full.confidence.score() >= stream_final.confidence.score(),
+            "agreeing full-track confidence ({:.3}) must be >= streaming equivalent (median={:.3}, final={:.3})",
+            full.confidence.score(),
+            stream_median_conf,
+            stream_final.confidence.score()
+        );
+    }
+
+    #[test]
+    fn full_track_forward_backward_disagreement_downgrades_or_abstains() {
+        // 1. Direct self-consistency checks on `reconcile_full_track_passes`.
+        let fwd = StreamingPassSummary {
+            bpm: 96.0,
+            confidence: 0.86,
+            coverage: 0.85,
+            octave_corrected: false,
+        };
+        let bwd_agree = StreamingPassSummary {
+            bpm: 96.4,
+            confidence: 0.85,
+            coverage: 0.85,
+            octave_corrected: false,
+        };
+        let bwd_disagree = StreamingPassSummary {
+            bpm: 138.0,
+            confidence: 0.85,
+            coverage: 0.85,
+            octave_corrected: false,
+        };
+        let dp_96 = TempoEstimate {
+            bpm: 96.2,
+            confidence: Confidence::new(0.84),
+            octave_corrected: false,
+        };
+
+        let (_, agreed_conf, _) =
+            reconcile_full_track_passes(Some(fwd), Some(bwd_agree), Some(dp_96), None, None)
+                .expect("agreeing passes must lock");
+
+        // Forward/backward disagreement with no DP tie-break must abstain.
+        assert!(
+            reconcile_full_track_passes(Some(fwd), Some(bwd_disagree), None, None, None).is_none(),
+            "unresolved forward/backward disagreement must abstain"
+        );
+
+        // Forward/backward disagreement even with DP tie-break must downgrade
+        // confidence strictly below both the winning pass and agreeing baseline.
+        let (_, tied_conf, _) =
+            reconcile_full_track_passes(Some(fwd), Some(bwd_disagree), Some(dp_96), None, None)
+                .expect("strong 2-of-3 tie-break may emit at downgraded confidence");
+        assert!(
+            tied_conf.score() < fwd.confidence && tied_conf.score() < agreed_conf.score() - 0.12,
+            "forward/backward disagreement must downgrade confidence ({:.3} vs fwd={:.3}, agreed={:.3})",
+            tied_conf.score(),
+            fwd.confidence,
+            agreed_conf.score()
+        );
+
+        // 2. End-to-end two-tempo split track (14 s at 96 BPM followed by 14 s
+        //    at 138 BPM): forward and backward lock onto unrelated tempi, so
+        //    `analyze_track` must either abstain or report strictly lower
+        //    confidence than the steady streaming baseline.
+        let mut split_frames = Vec::new();
+        let dt = 0.025;
+        let mut t = 0.0_f64;
+        let mut next_beat = 0.5_f64;
+        while t <= 28.0 {
+            if t >= next_beat {
+                split_frames.push(frame_with_onset(t, 0, 0.85));
+                next_beat += if t < 14.0 { 60.0 / 96.0 } else { 60.0 / 138.0 };
+            } else {
+                split_frames.push(empty_frame(t));
+            }
+            t += dt;
+        }
+        let mut stream_dec = TempoDecision::new();
+        let mut stream_confs = Vec::new();
+        for f in &split_frames {
+            stream_dec.push(f);
+            if let Some(est) = stream_dec.current() {
+                stream_confs.push(est.confidence.score());
+            }
+        }
+        stream_confs.sort_by(|a, b| a.total_cmp(b));
+        let stream_med_conf = stream_confs[stream_confs.len() / 2];
+
+        if let Some(ft_est) = TempoDecision::analyze_track(&split_frames) {
+            assert!(
+                ft_est.confidence.score() < stream_med_conf - 0.05,
+                "end-to-end split-tempo disagreement must downgrade confidence ({:.3} vs stream {:.3})",
+                ft_est.confidence.score(),
+                stream_med_conf
+            );
+        }
+    }
+
+    #[test]
+    fn full_track_abstains_on_empty_and_irregular_onsets() {
+        assert!(TempoDecision::analyze_track(&[]).is_none());
+        let irregular = [
+            0.31, 0.89, 1.94, 2.41, 3.77, 4.18, 5.83, 6.42, 7.11, 8.95, 9.63, 11.42, 12.09, 13.88,
+            14.71, 16.54,
+        ];
+        let frames: Vec<AnalysisFrame> = irregular
+            .iter()
+            .map(|&t| frame_with_onset(t, 0, 0.75))
+            .collect();
+        assert!(
+            TempoDecision::analyze_track(&frames).is_none(),
+            "irregular onsets must abstain in full-track mode"
         );
     }
 }

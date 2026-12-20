@@ -5,13 +5,14 @@
 //! Usage:
 //!   `cargo run --example tempo_decision -- path/to/file.wav`
 //!   `cargo run --example tempo_decision -- --best-effort path/to/file.wav`
+//!   `cargo run --example tempo_decision -- --full-track path/to/file.wav`
 
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process;
 
-use lumi_core::analyzer::Analyzer;
+use lumi_core::analyzer::{AnalysisFrame, Analyzer};
 use lumi_core::band_analyzer::BandAnalyzer;
 use lumi_core::input::PcmBlock;
 use lumi_core::onset_tempo::{TempoDecision, TempoReadout};
@@ -52,19 +53,26 @@ fn read_wav_pcm16(path: &Path) -> Result<(u32, u16, Vec<f32>), String> {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut best_effort_mode = false;
+    let mut full_track_mode = false;
     let mut wav_arg: Option<String> = None;
     for a in args {
         if a == "--best-effort" {
             best_effort_mode = true;
+        } else if a == "--full-track" {
+            full_track_mode = true;
         } else if wav_arg.is_none() {
             wav_arg = Some(a);
         } else {
-            eprintln!("Usage: tempo_decision [--best-effort] <path/to/audio.wav>");
+            eprintln!("Usage: tempo_decision [--best-effort | --full-track] <path/to/audio.wav>");
             process::exit(2);
         }
     }
+    if best_effort_mode && full_track_mode {
+        eprintln!("error: --best-effort and --full-track are mutually exclusive");
+        process::exit(2);
+    }
     let Some(arg) = wav_arg else {
-        eprintln!("Usage: tempo_decision [--best-effort] <path/to/audio.wav>");
+        eprintln!("Usage: tempo_decision [--best-effort | --full-track] <path/to/audio.wav>");
         process::exit(2);
     };
     let path = Path::new(&arg);
@@ -76,9 +84,47 @@ fn main() {
         }
     };
     let mut analyzer = BandAnalyzer::new();
-    let mut decision = TempoDecision::new();
     let ch = usize::from(channels);
     let block_samples = BLOCK_FRAMES * ch;
+    let total_s = samples.len() as f64 / f64::from(sample_rate) / ch as f64;
+
+    if full_track_mode {
+        let mut frame_offset = 0_usize;
+        let mut frames: Vec<AnalysisFrame> = Vec::with_capacity(samples.len() / block_samples + 1);
+        for chunk in samples.chunks(block_samples) {
+            let block = PcmBlock {
+                start: frame_offset as f64 / f64::from(sample_rate),
+                sample_rate,
+                channels,
+                samples: chunk.to_vec(),
+            };
+            frames.push(analyzer.analyze(&block));
+            frame_offset += chunk.len() / ch;
+        }
+        match TempoDecision::analyze_track(&frames) {
+            Some(est) => {
+                println!(
+                    "{}: full-track locked {:.2} BPM | conf {:.2} ({:.0}s, {} frames)",
+                    path.display(),
+                    est.bpm,
+                    est.confidence.score(),
+                    total_s,
+                    frames.len()
+                );
+            }
+            None => {
+                println!(
+                    "{}: full-track NO LOCK ({:.0}s, {} frames)",
+                    path.display(),
+                    total_s,
+                    frames.len()
+                );
+            }
+        }
+        return;
+    }
+
+    let mut decision = TempoDecision::new();
     let mut frame_offset = 0_usize;
     let mut polls = 0_u64;
     let mut locks: Vec<f64> = Vec::new();
@@ -104,7 +150,6 @@ fn main() {
         }
     }
 
-    let total_s = samples.len() as f64 / f64::from(sample_rate) / ch as f64;
     if locks.is_empty() {
         if best_effort_mode {
             if let Some(TempoReadout::BestEffort(be)) = decision.best_effort() {

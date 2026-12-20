@@ -14,7 +14,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lumi_core::analyzer::Analyzer;
+use lumi_core::analyzer::{AnalysisFrame, Analyzer};
 use lumi_core::band_analyzer::BandAnalyzer;
 use lumi_core::input::PcmBlock;
 use lumi_core::onset_tempo::{OnsetTempoTracker, TempoDecision};
@@ -307,4 +307,33 @@ fn corpus_tempo_matches_manifest() {
 #[test]
 fn corpus_decision_matches_manifest() {
     run_corpus_check("TempoDecision", TempoDecision::new);
+}
+
+struct FullTrackCorpusAdapter {
+    frames: Vec<AnalysisFrame>,
+}
+
+impl FullTrackCorpusAdapter {
+    fn new() -> Self {
+        Self { frames: Vec::new() }
+    }
+}
+
+impl TempoTracker for FullTrackCorpusAdapter {
+    fn push(&mut self, frame: &AnalysisFrame) {
+        self.frames.push(frame.clone());
+    }
+
+    fn estimate(&self) -> Option<TempoEstimate> {
+        TempoDecision::analyze_track(&self.frames)
+    }
+
+    fn reset(&mut self) {
+        self.frames.clear();
+    }
+}
+
+#[test]
+fn corpus_full_track_matches_manifest() {
+    run_corpus_check("TempoDecision::analyze_track", FullTrackCorpusAdapter::new);
 }
