@@ -33,8 +33,21 @@ pub mod types;
 
 pub use band_analyzer::BandAnalyzer;
 pub use clock::{MusicalPosition, SongClock};
+pub use cue::{Cue, CueId, CueScheduler, FiredCue, LatePolicy, MusicalCueScheduler};
 pub use key::{KeyTracker, Mode, MusicalKey, PitchClass};
 pub use key_detector::{ChromaFrame, ChromaKeyTracker, KeyDecision};
+pub use latency::{
+    CalibrationFailure, CalibrationState, HostCalibrationSession, LatencyCalibrator,
+    LatencyProfile, OffsetEstimate,
+};
+pub use modulation::{
+    EnvelopeFollower, LfoWaveform, ModCaps, ModOutput, ModRoute, ModSignal, ModSource,
+    ModulationBus, MusicalLfo, MusicalRate, ParamId, Polarity, SignalKind,
+};
 pub use onset_tempo::{OnsetTempoTracker, TempoDecision};
+pub use spectrum::{
+    BandDef, EqCurve, OriginClass, QualityReport, SpectrumAnalyzer, SpectrumReading,
+    UpgradeVerification,
+};
 pub use tempo::TempoEstimate;
 pub use types::{Confidence, Meter, Seconds};

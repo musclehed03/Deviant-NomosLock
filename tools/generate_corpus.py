@@ -1370,12 +1370,296 @@ def generate_key_corpus(out_dir):
     print("key manifest:", len(manifest["files"]), "files")
 
 
+# ---------------------------------------------------------------------------
+# Quality / spectrum ground-truth corpus (`corpus-quality/`)
+# ---------------------------------------------------------------------------
+
+def write_wav_stereo_sr(path, left, right, sr):
+    """Write stereo 16-bit PCM WAV at arbitrary sample rate `sr`."""
+    import wave
+
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        frames = bytearray()
+        for l_s, r_s in zip(left, right):
+            lv = int(max(-1.0, min(1.0, l_s)) * 32767.0)
+            rv = int(max(-1.0, min(1.0, r_s)) * 32767.0)
+            frames += struct.pack("<hh", lv, rv)
+        w.writeframes(frames)
+
+
+def render_quality_master(sr=44100, duration=10.0):
+    """Synthesize a harmonically rich, full-spectrum STEREO musical master with
+    realistic dynamics (percussive beats + chordal body + stereo broadband
+    high-frequency shimmer extending smoothly up to Nyquist).
+
+    Stereo is critical: LAME MP3 selects its lowpass cutoff per-channel, so
+    real-world 320 / 192 / 128 / 96 / 64 kbps stereo files exhibit the classic
+    20.5 / 18.6 / 16.5 / 15.0 / 11.0 kHz ladder.
+    """
+    rng_l = random.Random(20261219)
+    rng_r = random.Random(20261220)
+    n = int(sr * duration)
+    left = [0.0] * n
+    right = [0.0] * n
+    beat_dur = 0.5  # 120 BPM
+
+    chord_roots = [110.0, 146.83, 164.81, 130.81]  # A2, D3, E3, C3
+    for i in range(n):
+        t = i / sr
+        beat_idx = int(t / beat_dur)
+        bt = t - beat_idx * beat_dur
+        bar_idx = (beat_idx // 4) % len(chord_roots)
+        root = chord_roots[bar_idx]
+
+        accent = 1.0 if (beat_idx % 2 == 0) else 0.52
+        bar_gain = 1.0 if ((beat_idx // 4) % 2 == 0) else 0.42
+
+        # Center kick drum transient
+        kick = 0.0
+        if bt < 0.14:
+            k_env = math.exp(-bt * 26.0)
+            k_freq = 52.0 + 110.0 * math.exp(-bt * 38.0)
+            kick = math.sin(2.0 * math.pi * k_freq * bt) * k_env * 0.72 * accent
+
+        # Rich harmonic bass + stereo-detuned triad chord
+        c_env = math.exp(-bt * 4.5) * 0.65 + 0.12
+        chord_l = 0.0
+        chord_r = 0.0
+        for ratio in (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 9.0, 12.0):
+            w = 1.0 / (ratio ** 0.85)
+            chord_l += math.sin(2.0 * math.pi * root * ratio * t) * w
+            chord_r += math.sin(2.0 * math.pi * (root * 1.003) * ratio * t + 0.4) * w
+        chord_l *= 0.11 * c_env
+        chord_r *= 0.11 * c_env
+
+        # Decorrelated stereo hi-hat / air shimmer filling smoothly up to Nyquist
+        hat_env = math.exp(-bt * 32.0) * 0.24 * accent + 0.035
+        noise_l = rng_l.uniform(-1.0, 1.0) * hat_env
+        noise_r = rng_r.uniform(-1.0, 1.0) * hat_env
+
+        left[i] = (kick + chord_l + noise_l) * bar_gain
+        right[i] = (kick + chord_r + noise_r) * bar_gain
+
+    peak = max(max(abs(x) for x in left), max(abs(x) for x in right)) or 1.0
+    scale = 0.89125 / peak  # -1.0 dBFS peak
+    return [x * scale for x in left], [x * scale for x in right]
+
+
+def generate_quality_corpus(out_dir):
+    import subprocess
+    import tempfile
+
+    os.makedirs(out_dir, exist_ok=True)
+    manifest = {
+        "description": "Ground-truth spectrum, spectral-ceiling, lossy-origin, sample-rate, and loudness/dynamics corpus (stereo).",
+        "files": [],
+    }
+
+    def run_ffmpeg(args):
+        res = subprocess.run(["ffmpeg", "-y", "-v", "error", *args], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg failed: {' '.join(args)}\n{res.stderr}")
+
+    # 1. Full-spectrum 44.1 kHz stereo lossless master
+    master_44k = os.path.join(out_dir, "master_44k.wav")
+    m_l, m_r = render_quality_master(sr=44100, duration=10.0)
+    write_wav_stereo_sr(master_44k, m_l, m_r, 44100)
+    manifest["files"].append(
+        {
+            "file": "master_44k.wav",
+            "kind": "lossless_master",
+            "container_rate": 44100,
+            "expected_content_rate": 44100,
+            "true_origin": "lossless",
+            "min_ceiling_hz": 19000,
+            "max_ceiling_hz": 22050,
+            "notes": "Full-spectrum 44.1 kHz stereo lossless synth master with realistic musical dynamics.",
+        }
+    )
+    print("wrote quality: master_44k.wav")
+
+    # 2. Fake-lossless MP3 round-trip ladder (320 / 192 / 128 / 96 / 64 kbps stereo -> 44.1 kHz WAV)
+    mp3_specs = [
+        (320, "mp3_320", 19000, 21200),
+        (192, "mp3_192", 17200, 19800),
+        (128, "mp3_128_or_below", 15000, 17500),
+        (96, "mp3_128_or_below", 13500, 16500),
+        (64, "mp3_128_or_below", 9500, 13000),
+    ]
+    for kbps, origin_class, min_hz, max_hz in mp3_specs:
+        wav_name = f"mp3_{kbps}.wav"
+        wav_path = os.path.join(out_dir, wav_name)
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
+            tmp_mp3 = tf.name
+        try:
+            run_ffmpeg(["-i", master_44k, "-c:a", "libmp3lame", "-b:a", f"{kbps}k", tmp_mp3])
+            run_ffmpeg(["-i", tmp_mp3, "-ar", "44100", "-ac", "2", "-sample_fmt", "s16", wav_path])
+        finally:
+            if os.path.exists(tmp_mp3):
+                os.unlink(tmp_mp3)
+        manifest["files"].append(
+            {
+                "file": wav_name,
+                "kind": "mp3_roundtrip",
+                "bitrate_kbps": kbps,
+                "container_rate": 44100,
+                "expected_content_rate": 44100,
+                "true_origin": origin_class,
+                "min_ceiling_hz": min_hz,
+                "max_ceiling_hz": max_hz,
+                "notes": f"master_44k -> libmp3lame {kbps} kbps stereo -> 44.1 kHz WAV container (fake lossless).",
+            }
+        )
+        print("wrote quality:", wav_name)
+
+    # 3. 44.1 -> 96 kHz upsample (container 96 kHz, content capped at 44.1 kHz class)
+    up_name = "upsampled_44k_to_96k.wav"
+    up_path = os.path.join(out_dir, up_name)
+    run_ffmpeg(["-i", master_44k, "-ar", "96000", "-ac", "2", "-sample_fmt", "s16", up_path])
+    manifest["files"].append(
+        {
+            "file": up_name,
+            "kind": "upsampled_fake_hires",
+            "container_rate": 96000,
+            "expected_content_rate": 44100,
+            "true_origin": "lossless",
+            "min_ceiling_hz": 19000,
+            "max_ceiling_hz": 22500,
+            "notes": "44.1 kHz master resampled to 96 kHz; content ceiling <= ~22 kHz, content_rate must be 44.1k-class.",
+        }
+    )
+    print("wrote quality:", up_name)
+
+    # 4. Genuine 96 kHz hi-res master (native 96 kHz synth with energy up to ~44 kHz)
+    gen96_name = "genuine_96k.wav"
+    gen96_path = os.path.join(out_dir, gen96_name)
+    g_l, g_r = render_quality_master(sr=96000, duration=8.0)
+    write_wav_stereo_sr(gen96_path, g_l, g_r, 96000)
+    manifest["files"].append(
+        {
+            "file": gen96_name,
+            "kind": "genuine_hires",
+            "container_rate": 96000,
+            "expected_content_rate": 96000,
+            "true_origin": "lossless",
+            "min_ceiling_hz": 30000,
+            "max_ceiling_hz": 48000,
+            "notes": "Native 96 kHz full-spectrum stereo synth; verifies genuine hi-res reports content_rate=96000.",
+        }
+    )
+    print("wrote quality:", gen96_name)
+
+    # 5. Lowpassed-at-12 kHz fake hi-res (96 kHz container, steep 12 kHz brickwall)
+    lp12_name = "lowpass_12k_fake_hires.wav"
+    lp12_path = os.path.join(out_dir, lp12_name)
+    run_ffmpeg(
+        [
+            "-i",
+            master_44k,
+            "-af",
+            "firequalizer=gain='if(lte(f,12000),0,-60)':zero_phase=on",
+            "-ar",
+            "96000",
+            "-ac",
+            "2",
+            "-sample_fmt",
+            "s16",
+            lp12_path,
+        ]
+    )
+    manifest["files"].append(
+        {
+            "file": lp12_name,
+            "kind": "lowpass_fake_hires",
+            "container_rate": 96000,
+            "expected_content_rate": 44100,
+            "true_origin": "mp3_128_or_below",
+            "min_ceiling_hz": 11000,
+            "max_ceiling_hz": 13000,
+            "notes": "Brickwall 12 kHz lowpass saved at 96 kHz; must read ~12 kHz ceiling and never classify as lossless.",
+        }
+    )
+    print("wrote quality:", lp12_name)
+
+    # 6. Quiet master (-20 dB gain)
+    quiet_name = "quiet_minus20db.wav"
+    quiet_path = os.path.join(out_dir, quiet_name)
+    run_ffmpeg(
+        [
+            "-i",
+            master_44k,
+            "-af",
+            "volume=-20dB",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-sample_fmt",
+            "s16",
+            quiet_path,
+        ]
+    )
+    manifest["files"].append(
+        {
+            "file": quiet_name,
+            "kind": "quiet_master",
+            "container_rate": 44100,
+            "expected_content_rate": 44100,
+            "true_origin": "lossless",
+            "expected_lufs_delta_vs_master": -20.0,
+            "notes": "master_44k attenuated by exact -20 dB.",
+        }
+    )
+    print("wrote quality:", quiet_name)
+
+    # 7. Clipped master (+18 dB hard-clipped)
+    clipped_name = "clipped_master.wav"
+    clipped_path = os.path.join(out_dir, clipped_name)
+    run_ffmpeg(
+        [
+            "-i",
+            master_44k,
+            "-af",
+            "volume=18dB",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-sample_fmt",
+            "s16",
+            clipped_path,
+        ]
+    )
+    manifest["files"].append(
+        {
+            "file": clipped_name,
+            "kind": "clipped_master",
+            "container_rate": 44100,
+            "expected_content_rate": 44100,
+            "true_origin": "lossless",
+            "notes": "master_44k driven +18 dB into 16-bit hard clipping; dynamic range and crest drop materially.",
+        }
+    )
+    print("wrote quality:", clipped_name)
+
+    with open(os.path.join(out_dir, "manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=2)
+    print("quality manifest:", len(manifest["files"]), "files")
+
+
 if __name__ == "__main__":
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if len(sys.argv) > 1 and sys.argv[1] == "--key-only":
         key_out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(repo_root, "corpus-key")
         generate_key_corpus(key_out)
+    elif len(sys.argv) > 1 and sys.argv[1] == "--quality-only":
+        qual_out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(repo_root, "corpus-quality")
+        generate_quality_corpus(qual_out)
     else:
         main()
         if len(sys.argv) == 1:
             generate_key_corpus(os.path.join(repo_root, "corpus-key"))
+            generate_quality_corpus(os.path.join(repo_root, "corpus-quality"))

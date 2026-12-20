@@ -1,0 +1,117 @@
+{
+  "description": "Ground-truth spectrum, spectral-ceiling, lossy-origin, sample-rate, and loudness/dynamics corpus (stereo).",
+  "files": [
+    {
+      "file": "master_44k.wav",
+      "kind": "lossless_master",
+      "container_rate": 44100,
+      "expected_content_rate": 44100,
+      "true_origin": "lossless",
+      "min_ceiling_hz": 19000,
+      "max_ceiling_hz": 22050,
+      "notes": "Full-spectrum 44.1 kHz stereo lossless synth master with realistic musical dynamics."
+    },
+    {
+      "file": "mp3_320.wav",
+      "kind": "mp3_roundtrip",
+      "bitrate_kbps": 320,
+      "container_rate": 44100,
+      "expected_content_rate": 44100,
+      "true_origin": "mp3_320",
+      "min_ceiling_hz": 19000,
+      "max_ceiling_hz": 21200,
+      "notes": "master_44k -> libmp3lame 320 kbps stereo -> 44.1 kHz WAV container (fake lossless)."
+    },
+    {
+      "file": "mp3_192.wav",
+      "kind": "mp3_roundtrip",
+      "bitrate_kbps": 192,
+      "container_rate": 44100,
+      "expected_content_rate": 44100,
+      "true_origin": "mp3_192",
+      "min_ceiling_hz": 17200,
+      "max_ceiling_hz": 19800,
+      "notes": "master_44k -> libmp3lame 192 kbps stereo -> 44.1 kHz WAV container (fake lossless)."
+    },
+    {
+      "file": "mp3_128.wav",
+      "kind": "mp3_roundtrip",
+      "bitrate_kbps": 128,
+      "container_rate": 44100,
+      "expected_content_rate": 44100,
+      "true_origin": "mp3_128_or_below",
+      "min_ceiling_hz": 15000,
+      "max_ceiling_hz": 17500,
+      "notes": "master_44k -> libmp3lame 128 kbps stereo -> 44.1 kHz WAV container (fake lossless)."
+    },
+    {
+      "file": "mp3_96.wav",
+      "kind": "mp3_roundtrip",
+      "bitrate_kbps": 96,
+      "container_rate": 44100,
+      "expected_content_rate": 44100,
+      "true_origin": "mp3_128_or_below",
+      "min_ceiling_hz": 13500,
+      "max_ceiling_hz": 16500,
+      "notes": "master_44k -> libmp3lame 96 kbps stereo -> 44.1 kHz WAV container (fake lossless)."
+    },
+    {
+      "file": "mp3_64.wav",
+      "kind": "mp3_roundtrip",
+      "bitrate_kbps": 64,
+      "container_rate": 44100,
+      "expected_content_rate": 44100,
+      "true_origin": "mp3_128_or_below",
+      "min_ceiling_hz": 9500,
+      "max_ceiling_hz": 13000,
+      "notes": "master_44k -> libmp3lame 64 kbps stereo -> 44.1 kHz WAV container (fake lossless)."
+    },
+    {
+      "file": "upsampled_44k_to_96k.wav",
+      "kind": "upsampled_fake_hires",
+      "container_rate": 96000,
+      "expected_content_rate": 44100,
+      "true_origin": "lossless",
+      "min_ceiling_hz": 19000,
+      "max_ceiling_hz": 22500,
+      "notes": "44.1 kHz master resampled to 96 kHz; content ceiling <= ~22 kHz, content_rate must be 44.1k-class."
+    },
+    {
+      "file": "genuine_96k.wav",
+      "kind": "genuine_hires",
+      "container_rate": 96000,
+      "expected_content_rate": 96000,
+      "true_origin": "lossless",
+      "min_ceiling_hz": 30000,
+      "max_ceiling_hz": 48000,
+      "notes": "Native 96 kHz full-spectrum stereo synth; verifies genuine hi-res reports content_rate=96000."
+    },
+    {
+      "file": "lowpass_12k_fake_hires.wav",
+      "kind": "lowpass_fake_hires",
+      "container_rate": 96000,
+      "expected_content_rate": 44100,
+      "true_origin": "mp3_128_or_below",
+      "min_ceiling_hz": 11000,
+      "max_ceiling_hz": 13000,
+      "notes": "Brickwall 12 kHz lowpass saved at 96 kHz; must read ~12 kHz ceiling and never classify as lossless."
+    },
+    {
+      "file": "quiet_minus20db.wav",
+      "kind": "quiet_master",
+      "container_rate": 44100,
+      "expected_content_rate": 44100,
+      "true_origin": "lossless",
+      "expected_lufs_delta_vs_master": -20.0,
+      "notes": "master_44k attenuated by exact -20 dB."
+    },
+    {
+      "file": "clipped_master.wav",
+      "kind": "clipped_master",
+      "container_rate": 44100,
+      "expected_content_rate": 44100,
+      "true_origin": "lossless",
+      "notes": "master_44k driven +18 dB into 16-bit hard clipping; dynamic range and crest drop materially."
+    }
+  ]
+}

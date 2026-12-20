@@ -1231,7 +1231,7 @@ fn rotated_pearson(chroma: &[f64; 12], profile: &[f64; 12], tonic: usize) -> f64
 }
 
 /// Iterative in-place radix-2 Cooley-Tukey FFT (std-only, zero heap allocation).
-fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
+pub(crate) fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     let mut j = 0_usize;
     for i in 1..n {

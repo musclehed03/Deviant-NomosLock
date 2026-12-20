@@ -38,6 +38,19 @@ decisions from v0 are all closed below.
   in this crate. Hosts (Flow, Flow Android, DeviantScope, Lumi-Dancer) call
   both. Lumi-Core also *verifies* DME: its quality measurement proves whether
   upgrade processing is actually running on a track, before and after.
+- **Locked shared 31-band frequency definition (20 Hz–20 kHz):**
+  Every product in the Dollhouse Deviants family — Lumi-Core's spectrum
+  analysis, DeviantScope's spectrum display, and Flow's 31-band EQ — reads
+  the **exact same** 31 log-spaced third-octave band definition over
+  `[20 Hz, 20_000 Hz]` (the EasyEffects log-scale frequency mapping,
+  reimplemented clean-room from the mathematics; no GPL code copied):
+  for band `k` in `0..31`, `low_hz(k) = 20 * 10^(3*k/31)`,
+  `high_hz(k) = 20 * 10^(3*(k+1)/31)`, and geometric center
+  `center_hz(k) = sqrt(low_hz(k) * high_hz(k))` (band 15 centered at the
+  exact geometric midpoint `sqrt(20 * 20_000) ≈ 632.46 Hz`, bandwidth `3/31`
+  decades ≈ `0.3215` octaves, zero overlap and zero gaps). Exposed by `lumi_core::spectrum::band_definitions()`,
+  `band_center_hz()`, and `band_for_frequency()` so a frequency means the
+  exact same band in every app.
 - **Consumer order:** (1) DeviantScope, as a post-publish upgrade only —
   nothing here may delay its Dec 31, 2026 publish; (2) Lumi-Dancer
   (phone, then tablet, then desktop/laptop); (3) Flow desktop + Flow
@@ -67,11 +80,15 @@ decisions from v0 are all closed below.
 7. **modulation** — the modulation bus: beat/bar/phase/energy/key signals
    hosts route to visual parameters, with smoothing, bounds, and the
    Reduced Motion / Reduced Flash caps defined in Lumi-Dancer.
-8. **spectrum** — full EQ-band analysis, loudness, dynamics, and
-   **true-quality measurement**: codec/bitrate/sample-rate evidence and
-   spectral-cutoff (fake-lossless) detection. Feeds honest quality badges
-   (the seal shows ACTUAL quality, never selected quality) and computes
-   auto-EQ curves for DME to apply.
+8. **spectrum** — locked shared 31-band log-spaced spectrum analysis
+   (`20 Hz–20 kHz`, see above), track-level percentile spectra, gated
+   loudness (BS.1770-4 approximation) and dynamics, and **true-quality
+   measurement**: spectral ceiling, lossy-origin classification (with
+   `Unknown` abstention and strict anti-over-claim rules), container vs.
+   true content sample rate, and `verify_upgrade(before, after)` checks.
+   Feeds honest quality badges (the seal shows ACTUAL quality, never
+   selected quality) and computes clamped, smoothed 31-band auto-EQ curves
+   for DME to apply.
 9. **key** — musical key detection (pitch class, mode, confidence),
    Camelot-style compatibility for harmonic mixing.
 10. **dj** — the DJ mix planner: given two tracks' BPM, phase, key, and
