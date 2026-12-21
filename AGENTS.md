@@ -27,7 +27,8 @@ only), Lumi-Dancer, Flow desktop + Flow Android (last, after proven).
 - **Std-only core for now.** No external crates without Baxter's go — the
   engine must stay dependency-light and portable to every host.
 - **License hygiene:** this repo is MIT OR Apache-2.0. Never copy code
-  from GPL projects (Flow is GPL-3.0-only) into this repo. Reimplement
+  from GPL projects (Flow and the Deviant Multimedia Engine are
+  GPL-3.0-only) into this repo. Reimplement
   ideas; do not lift code. Kotlin reference code in Lumi-Dancer is Sonja's
   own and may inform the design.
 - **Confidence gating:** no confident tempo/key → report none. Never force
