@@ -2,7 +2,7 @@
 
 [github.com/musclehed03](https://github.com/musclehed03) · [dollhousedeviants.com](https://dollhousedeviants.com)
 
-# Lumi-Core Engine
+# Deviant NomosLock Engine
 
 The shared beat and audio-intelligence core for Dollhouse Deviants
 instruments — one Rust engine that every host binds to, so tempo, phase,
@@ -27,16 +27,16 @@ EQ truth, key, and DJ mixing logic are written once and proven once.
 
 ## Brain, not hands
 
-Lumi-Core *reads and decides*. The **Deviant Multimedia Engine** *executes*:
+Deviant NomosLock *reads and decides*. The **Deviant Multimedia Engine** *executes*:
 EQ/gain application, crossfade and tempo-adjust execution, upscaling,
-bit-perfect output. Both are Rust and share this crate's types. Lumi-Core
+bit-perfect output. Both are Rust and share this crate's types. Deviant NomosLock
 also verifies the Multimedia Engine — its measurements prove whether
 upgrade processing is actually running on a track.
 
 ## Hosts (in integration order)
 
 1. **Le'DeviantScope** — post-publish upgrade only
-2. **Lumi-Dancer** — phone, then tablet, then desktop/laptop
+2. **NomosLock-Dancer** — phone, then tablet, then desktop/laptop
 3. **Flow** (desktop + Android port) — last, once proven
 
 Inputs are adapters: file playback, microphone, stream, system/app audio

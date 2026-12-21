@@ -148,7 +148,7 @@ already hers.**
   - Chain-position thinking: a "what the EQ is doing" view is a *utility* visualizer type,
     different in kind from the entertainment types.
 - **What feels great:** nothing about it is a light show — and that's the lesson. It feels
-  *trustworthy*. DeviantScope's education angle (Lumi-Guide: what you see / what it's doing /
+  *trustworthy*. DeviantScope's education angle (NomosLock-Guide: what you see / what it's doing /
   why it works) pairs naturally with one honest analyzer mode among the eye candy.
 
 ---
@@ -265,9 +265,9 @@ Ranked by **impact vs. effort** against DeviantScope's current Canvas 2D engine
    300-preset world. MIT engine; ship only self-authored/cleared presets + **user .milk
    import** (Poweramp model) to stay license-clean. Highest ceiling, highest cost: WebGL
    surface in the Tauri WebView, preset picker UX, flash-risk gating per preset. This is
-   the "huge upgrade" slot Lumi-Core-style — not a v1.x patch.
+   the "huge upgrade" slot Deviant NomosLock-style — not a v1.x patch.
 10. **Honest Analyzer mode** *(from EasyEffects)* — log-scale spectrum with frequency
-    labels, peak-hold readout, and optional level meter; pairs with Lumi-Guide education
+    labels, peak-hold readout, and optional level meter; pairs with NomosLock-Guide education
     copy ("what you see / what it's doing / why it works") and the latency-compensation
     story. Cheap to build, differentiates DeviantScope from every toy visualizer.
 11. **Spine type** *(from Cavasik/Cavalier)* — central spine with symmetric band-driven

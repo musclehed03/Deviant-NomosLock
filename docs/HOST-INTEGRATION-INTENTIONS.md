@@ -1,4 +1,4 @@
-# Build Intentions — Lumi-Core Engine
+# Build Intentions — Deviant NomosLock Engine
 
 Recorded 2026-12-19 at Sonja's direction. These intentions bind every
 future batch in this repo and every host integration. They exist so
@@ -6,7 +6,7 @@ capabilities are never built as dead ends.
 
 ## The input surface is wide — on purpose
 
-Lumi-Core accepts, by design: file audio, microphone, stream audio,
+Deviant NomosLock accepts, by design: file audio, microphone, stream audio,
 system/app-audio capture, MIDI clock, and host-provided
 spectrum/energy feeds. The core is input-agnostic (PCM / energy
 frames in); adapters are per-host and phased. No input on that list
@@ -15,7 +15,7 @@ it (MIDI clock sync from external gear is the standing example).
 
 ## Host-integration rule (the point of this file)
 
-When a host app integrates Lumi-Core (or the Deviant Multimedia
+When a host app integrates Deviant NomosLock (or the Deviant Multimedia
 Engine), the integration MUST ship real settings and controls for
 every input and capability it wires up, where prudent for that app:
 
@@ -45,5 +45,5 @@ cover a control at any viewport).
 ## Order of consumers (locked)
 
 DeviantScope first (post-publish upgrade only — the submitted build
-is untouched), then Lumi-Dancer (phone, tablet, desktop), then Flow
+is untouched), then NomosLock-Dancer (phone, tablet, desktop), then Flow
 desktop + Flow Android last, after the engine is proven.

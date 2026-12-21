@@ -3,7 +3,7 @@ import os
 
 import numpy as np
 
-base = "/home/sonja-on-fire/Lumi-Core-Engine/corpus-real"
+base = "/home/sonja-on-fire/Deviant NomosLock/corpus-real"
 tracks = json.load(open(os.path.join(base, "tracks.json")))
 
 import librosa

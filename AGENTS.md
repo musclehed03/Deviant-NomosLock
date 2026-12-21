@@ -1,10 +1,10 @@
-# AGENTS.md — Lumi-Core Engine
+# AGENTS.md — Deviant NomosLock Engine
 
 ## Scope
 Applies to this entire repository unless a deeper `AGENTS.md` overrides it.
 
 ## Project
-Lumi-Core Engine is the shared Rust beat/audio-intelligence core for
+Deviant NomosLock Engine is the shared Rust beat/audio-intelligence core for
 Dollhouse Deviants instruments: automatic BPM detection, a validated song
 clock, cue scheduling, latency calibration, full-band spectrum and
 true-quality measurement, musical key detection, and DJ beatmatch planning.
@@ -15,7 +15,7 @@ all v1 decisions there are locked by Sonja (2026-12-19); do not reopen
 them without her.
 
 Consumers, in integration order: Le'DeviantScope (post-publish upgrade
-only), Lumi-Dancer, Flow desktop + Flow Android (last, after proven).
+only), NomosLock-Dancer, Flow desktop + Flow Android (last, after proven).
 
 ## Start every task with current truth
 1. Read this file, `README.md`, and `docs/ARCHITECTURE.md`.
@@ -29,7 +29,7 @@ only), Lumi-Dancer, Flow desktop + Flow Android (last, after proven).
 - **License hygiene:** this repo is MIT OR Apache-2.0. Never copy code
   from GPL projects (Flow and the Deviant Multimedia Engine are
   GPL-3.0-only) into this repo. Reimplement
-  ideas; do not lift code. Kotlin reference code in Lumi-Dancer is Sonja's
+  ideas; do not lift code. Kotlin reference code in NomosLock-Dancer is Sonja's
   own and may inform the design.
 - **Confidence gating:** no confident tempo/key → report none. Never force
   a wrong grid on a performer.

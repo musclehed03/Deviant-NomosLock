@@ -1,4 +1,4 @@
-//! Shared types used across every Lumi-Core module and by the Deviant
+//! Shared types used across every Deviant NomosLock module and by the Deviant
 //! Multimedia Engine (the "hands" to this crate's "brain").
 
 /// Seconds in the host's media-time domain. All timestamps in the engine

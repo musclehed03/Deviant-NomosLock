@@ -1,6 +1,6 @@
 # GTZAN Abstention Diagnosis — 2026-12-19
 
-Why did Lumi-Core abstain on 245 of 998 scorable GTZAN tracks?
+Why did Deviant NomosLock abstain on 245 of 998 scorable GTZAN tracks?
 Measured by Baxter with the repo's own instruments: the three
 benchmark CSVs (all systems, same tracks) and `tempo_scan` (the raw
 window tracker) on a 12-track sample of abstentions across the five
@@ -12,9 +12,9 @@ worst genres.
   reggae 17, pop 16, country 12, rock 11, disco 3.
 - Stated-BPM bands are spread evenly (<70: 36; 70–100: 79;
   100–140: 76; >140: 54) — not purely a slow-track problem.
-- The pulse is usually *there*: on the exact tracks Lumi refused,
+- The pulse is usually *there*: on the exact tracks NomosLock refused,
   librosa scores Acc1 on 117 and Acc2-level on 59 more (176/245
-  findable); aubio 158/245. Lumi is stricter than the field, not
+  findable); aubio 158/245. NomosLock is stricter than the field, not
   deafer than the field.
 
 ## The 12-track window sample (stated → window median, lock share)

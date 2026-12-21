@@ -1,7 +1,7 @@
 //! Onset and energy analysis: turns PCM blocks into the events the tempo
 //! tracker and modulation bus consume.
 //!
-//! The design generalizes Lumi-Dancer's Kotlin `BandMusicAnalyzer`
+//! The design generalizes NomosLock-Dancer's Kotlin `BandMusicAnalyzer`
 //! (Sonja's own code): low/mid/high bands, RMS, and transient lanes
 //! (kick/snare/hat-style) from band onsets. Detection quality here is
 //! proven against the real-track corpus, not assumed.

@@ -5,8 +5,8 @@ Uses the exact Dec 19 cross-check call pattern:
     y, sr = librosa.load(wav_path, sr=22050, mono=True)
     bpm = float(librosa.feature.tempo(y=y, sr=sr)[0])
 
-Run with ~/lumi-venv/bin/python3:
-    ~/lumi-venv/bin/python3 tools/benchmark/run_librosa.py --workers 6
+Run with ~/nomoslock-venv/bin/python3:
+    ~/nomoslock-venv/bin/python3 tools/benchmark/run_librosa.py --workers 6
 """
 
 import argparse

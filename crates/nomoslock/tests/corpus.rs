@@ -14,11 +14,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lumi_core::analyzer::{AnalysisFrame, Analyzer};
-use lumi_core::band_analyzer::BandAnalyzer;
-use lumi_core::input::PcmBlock;
-use lumi_core::onset_tempo::{OnsetTempoTracker, TempoDecision};
-use lumi_core::tempo::{TempoEstimate, TempoTracker};
+use nomoslock::analyzer::{AnalysisFrame, Analyzer};
+use nomoslock::band_analyzer::BandAnalyzer;
+use nomoslock::input::PcmBlock;
+use nomoslock::onset_tempo::{OnsetTempoTracker, TempoDecision};
+use nomoslock::tempo::{TempoEstimate, TempoTracker};
 
 const BLOCK_FRAMES: usize = 1024;
 const BPM_TOLERANCE: f64 = 2.0;

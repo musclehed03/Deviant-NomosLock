@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the Lumi-Core ground-truth test corpus.
+"""Generate the Deviant NomosLock ground-truth test corpus.
 
 Every file is synthesized at an EXACT known tempo, so the truth is known
 by construction: BPM, meter, and the first downbeat's position are in

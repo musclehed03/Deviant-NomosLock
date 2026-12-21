@@ -1,9 +1,9 @@
 //! Scaffold smoke tests: the crate loads, the clock math is real, and the
 //! DJ planner behaves on the cases a performer would hit first.
 
-use lumi_core::clock::SongClock;
-use lumi_core::dj::{plan_transition, TrackProfile, TransitionKind};
-use lumi_core::types::Meter;
+use nomoslock::clock::SongClock;
+use nomoslock::dj::{plan_transition, TrackProfile, TransitionKind};
+use nomoslock::types::Meter;
 
 #[test]
 fn clock_positions_are_consistent() {

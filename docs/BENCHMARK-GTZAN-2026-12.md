@@ -1,6 +1,6 @@
 # Public Tempo Benchmark: GTZAN (December 2026)
 
-This document records an honest, reproducible tempo benchmark comparing **Lumi-Core** (`tempo_decision` at commit `1c0eb5d`, unmodified engine) against **librosa 1.0.1** and **aubio 0.4.9** on the public **GTZAN** dataset using the **Marchand & Peeters** corrected tempo annotations.
+This document records an honest, reproducible tempo benchmark comparing **Deviant NomosLock** (`tempo_decision` at commit `1c0eb5d`, unmodified engine) against **librosa 1.0.1** and **aubio 0.4.9** on the public **GTZAN** dataset using the **Marchand & Peeters** corrected tempo annotations.
 
 No engine code under `crates/` was modified before or during this run. All numbers below are computed directly from the committed per-track CSVs in `tools/benchmark/results/` via `tools/benchmark/scorer.py` and `tools/benchmark/report_stats.py`.
 
@@ -31,9 +31,9 @@ No engine code under `crates/` was modified before or during this run. All numbe
 
 | System | Version / Commit | Exact Invocation |
 |---|---|---|
-| **Lumi (`tempo_decision`)** | Commit `1c0eb5d` (release build, untouched) | `./target/release/examples/tempo_decision <wav_path>` (`median locked X.XX BPM` → `locked`; `NO LOCK at any point` → `abstain`) |
-| **librosa** | `1.0.1` (`~/lumi-venv`) | `y, sr = librosa.load(path, sr=22050, mono=True); float(librosa.feature.tempo(y=y, sr=sr)[0])` |
-| **aubio** | `0.4.9` (`~/lumi-venv`) | `src = aubio.source(path, 0, 512); o = aubio.tempo("default", 1024, 512, src.samplerate); median(60.0 / np.diff(beats))` |
+| **NomosLock (`tempo_decision`)** | Commit `1c0eb5d` (release build, untouched) | `./target/release/examples/tempo_decision <wav_path>` (`median locked X.XX BPM` → `locked`; `NO LOCK at any point` → `abstain`) |
+| **librosa** | `1.0.1` (`~/nomoslock-venv`) | `y, sr = librosa.load(path, sr=22050, mono=True); float(librosa.feature.tempo(y=y, sr=sr)[0])` |
+| **aubio** | `0.4.9` (`~/nomoslock-venv`) | `src = aubio.source(path, 0, 512); o = aubio.tempo("default", 1024, 512, src.samplerate); median(60.0 / np.diff(beats))` |
 
 All three runners (`tools/benchmark/run_lumi.py`, `tools/benchmark/run_librosa.py`, `tools/benchmark/run_aubio.py`) read the same `tools/benchmark/data/manifest.csv`, checkpoint and flush every row as it completes, skip already-recorded tracks on resume, and emit one row per track (`file,genre,stated_bpm,estimated_bpm,status,runtime_s`).
 
@@ -46,15 +46,15 @@ python3 -m unittest -v tools/benchmark/test_scorer.py
 # 2. Fetch and prepare GTZAN (local, gitignored under tools/benchmark/data/)
 python3 tools/benchmark/fetch_gtzan.py --workers 8
 
-# 3. Build Lumi release example (zero engine edits)
+# 3. Build NomosLock release example (zero engine edits)
 cargo build --release --example tempo_decision
 
 # 4. Run all systems sequentially (uncontended per-track timings)
 python3 tools/benchmark/run_lumi.py --workers 8
 python3 tools/benchmark/run_lumi.py --workers 8 --best-effort
 python3 tools/benchmark/run_lumi.py --workers 8 --full-track
-~/lumi-venv/bin/python3 tools/benchmark/run_aubio.py --workers 8
-~/lumi-venv/bin/python3 tools/benchmark/run_librosa.py --workers 6
+~/nomoslock-venv/bin/python3 tools/benchmark/run_aubio.py --workers 8
+~/nomoslock-venv/bin/python3 tools/benchmark/run_librosa.py --workers 6
 
 # 5. Recompute all tables and reconciliation checks from the CSVs
 python3 tools/benchmark/report_stats.py
@@ -69,7 +69,7 @@ Spot-rerun determinism check: re-running 25 tracks sampled across the manifest v
 - **Acc1 (exact metrical level):** $|\hat{T} - T| / T \le 0.04$ (±4%).
 - **Acc2 (octave/triple equivalence):** $\exists\, m \in \{1, 2, \tfrac{1}{2}, 3, \tfrac{1}{3}\}$ such that $|\hat{T} - mT| / (mT) \le 0.04$.
 - **MAPE / Median APE:** mean and median of $100 \times |\hat{T} - T| / T$ over answered tracks at the exact metrical level.
-- **Abstention discipline:** Because Lumi can abstain (`NO LOCK`), Lumi is reported **both ways adjacent** — over **all 998 scorable tracks** (counting every abstention as a miss) AND over **answered tracks only** (753 tracks).
+- **Abstention discipline:** Because NomosLock can abstain (`NO LOCK`), NomosLock is reported **both ways adjacent** — over **all 998 scorable tracks** (counting every abstention as a miss) AND over **answered tracks only** (753 tracks).
 
 ---
 
@@ -77,46 +77,46 @@ Spot-rerun determinism check: re-running 25 tracks sampled across the manifest v
 
 | System | Scoring Scope | Scorable | Answered | Abstained | Acc1 (±4%) | Acc2 (±4% octave/3x) | MAPE (answered) | Median APE | Mean Runtime/Track |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Lumi (`tempo_decision` strict, pre-level baseline `90b0cca`) | All scorable (abstentions = miss) | 998 | 753 | 245 | 49.60% (495/998) | 64.33% (642/998) | — | — | 0.254s |
-| Lumi (`tempo_decision` strict, accent-grid level `25f5666`) | All scorable (abstentions = miss) | 998 | 753 | 245 | 51.90% (518/998) | 65.93% (658/998) | — | — | 0.291s |
-| Lumi (`tempo_decision` strict, DP beat tracker `519b4f6`) | All scorable (abstentions = miss) | 998 | 911 | 87 | 61.92% (618/998) | 80.96% (808/998) | — | — | 0.284s |
-| Lumi (`tempo_decision --full-track`, Brief 2 `5dcc1f1`) | All scorable (abstentions = miss) | 998 | 921 | 77 | 63.53% (634/998) | 83.87% (837/998) | — | — | 0.329s |
-| Lumi (`tempo_decision` strict, phase onset `5da1918`) | All scorable (abstentions = miss) | 998 | 914 | 84 | 62.73% (626/998) | 81.76% (816/998) | — | — | 0.367s |
-| Lumi (`tempo_decision` strict, **+ level round 2**) | **All scorable (abstentions = miss)** | 998 | 914 | 84 | **65.73%** (656/998) | **81.96%** (818/998) | — | — | 0.352s |
-| Lumi (`tempo_decision` strict, **+ level round 2**) | **Answered only (excl. abstentions)** | 998 | 914 | 84 | **71.77%** (656/914) | **89.50%** (818/914) | 16.36% | 0.52% | 0.352s |
-| Lumi (`tempo_decision --best-effort`, **+ level round 2**) | **All scorable (abstentions = miss)** | 998 | 960 | 38 | **67.43%** (673/998) | **84.67%** (845/998) | — | — | 0.390s |
-| Lumi (`tempo_decision --best-effort`, **+ level round 2**) | **Answered only (excl. abstentions)** | 998 | 960 | 38 | **70.10%** (673/960) | **88.02%** (845/960) | 17.10% | 0.60% | 0.390s |
-| Lumi (`tempo_decision --full-track`, **+ level round 2**) | **All scorable (abstentions = miss)** | 998 | 917 | 81 | **67.64%** (675/998) | **83.67%** (835/998) | — | — | 0.451s |
-| Lumi (`tempo_decision --full-track`, **+ level round 2**) | **Answered only (excl. abstentions)** | 998 | 917 | 81 | **73.61%** (675/917) | **91.06%** (835/917) | 15.58% | 0.48% | 0.451s |
+| NomosLock (`tempo_decision` strict, pre-level baseline `90b0cca`) | All scorable (abstentions = miss) | 998 | 753 | 245 | 49.60% (495/998) | 64.33% (642/998) | — | — | 0.254s |
+| NomosLock (`tempo_decision` strict, accent-grid level `25f5666`) | All scorable (abstentions = miss) | 998 | 753 | 245 | 51.90% (518/998) | 65.93% (658/998) | — | — | 0.291s |
+| NomosLock (`tempo_decision` strict, DP beat tracker `519b4f6`) | All scorable (abstentions = miss) | 998 | 911 | 87 | 61.92% (618/998) | 80.96% (808/998) | — | — | 0.284s |
+| NomosLock (`tempo_decision --full-track`, Brief 2 `5dcc1f1`) | All scorable (abstentions = miss) | 998 | 921 | 77 | 63.53% (634/998) | 83.87% (837/998) | — | — | 0.329s |
+| NomosLock (`tempo_decision` strict, phase onset `5da1918`) | All scorable (abstentions = miss) | 998 | 914 | 84 | 62.73% (626/998) | 81.76% (816/998) | — | — | 0.367s |
+| NomosLock (`tempo_decision` strict, **+ level round 2**) | **All scorable (abstentions = miss)** | 998 | 914 | 84 | **65.73%** (656/998) | **81.96%** (818/998) | — | — | 0.352s |
+| NomosLock (`tempo_decision` strict, **+ level round 2**) | **Answered only (excl. abstentions)** | 998 | 914 | 84 | **71.77%** (656/914) | **89.50%** (818/914) | 16.36% | 0.52% | 0.352s |
+| NomosLock (`tempo_decision --best-effort`, **+ level round 2**) | **All scorable (abstentions = miss)** | 998 | 960 | 38 | **67.43%** (673/998) | **84.67%** (845/998) | — | — | 0.390s |
+| NomosLock (`tempo_decision --best-effort`, **+ level round 2**) | **Answered only (excl. abstentions)** | 998 | 960 | 38 | **70.10%** (673/960) | **88.02%** (845/960) | 17.10% | 0.60% | 0.390s |
+| NomosLock (`tempo_decision --full-track`, **+ level round 2**) | **All scorable (abstentions = miss)** | 998 | 917 | 81 | **67.64%** (675/998) | **83.67%** (835/998) | — | — | 0.451s |
+| NomosLock (`tempo_decision --full-track`, **+ level round 2**) | **Answered only (excl. abstentions)** | 998 | 917 | 81 | **73.61%** (675/917) | **91.06%** (835/917) | 15.58% | 0.48% | 0.451s |
 | librosa 1.0.1 | All scorable (no abstentions) | 998 | 998 | 0 | **65.83%** (657/998) | **83.97%** (838/998) | 23.27% | 1.81% | 0.107s |
 | aubio 0.4.9 | All scorable (no abstentions) | 998 | 998 | 0 | **63.83%** (637/998) | **82.06%** (819/998) | 26.11% | 1.73% | 0.111s |
 
 *(Progression notes: (1) sustained-agreement best-effort readout at `90b0cca` lifted all-tracks Acc1 from 49.60% → 53.61% and Acc2 from 64.33% → 70.54% with 0 strict changes; (2) track-level phase-aligned accent-grid metrical-level arbitration at `25f5666` kept lock/abstain counts identical at `753/245` strict and lifted strict Acc1 to **51.90%** all / **68.79%** answered and Acc2 to **65.93%** all / **87.38%** answered (`+16` Acc2 / `0` lost; see Section 9); (3) adding the bounded trailing-window **DP/Viterbi beat tracker** at `519b4f6` (`DpBeatTracker`, `DP_WINDOW_SECONDS = 16.0 s`) cut strict abstentions by **64.5%** (`245 → 87`), lifting strict Acc1 to **61.92%** all / **67.84%** answered and Acc2 to **80.96%** all / **88.69%** answered, with best-effort at **63.83% / 83.67%** (see Section 10); (4) adding **full-track offline mode** at `5dcc1f1` (`TempoDecision::analyze_track` / `--full-track`, forward + time-reversed backward + full-record DP with 4% self-consistency) reached **63.53%** Acc1 / **83.87%** Acc2 all-tracks (`921/77`, `68.84% / 90.88%` answered, `0.55%` median APE; see Section 11); (5) adding the **per-band weighted phase-deviation onset channel** at `5da1918` (Brief 3 of 4, Benetos & Stylianou 2010 family, no SuperFlux, zero decision-layer changes) lifted strict to **62.73%** Acc1 / **81.76%** Acc2 (`classical +8`), best-effort to **64.53% / 84.47%**, and full-track to **63.93% / 83.97%** (see Section 12); (6) adding **downbeat-aware bar-phase level arbitration** (Brief 4 of 4, parameterized by [`Meter`], zero front-end / DP / coverage changes) keeps strict lock/abstain counts identical at `914/84` (`0` status diffs, `0` non-relation leaks across all 1,000 rows), lifts strict Acc1 by **`+3.01 pts`** all-tracks (`62.73% → 65.73%`, `+30` net) / **`+3.28 pts`** answered (`68.49% → 71.77%`, beating librosa `69.47%` by `+2.30 pts` on the exact same 914 tracks) while lifting strict Acc2 to **81.96%** (`+2` net, `89.50%` answered) and dropping MAPE `18.73% → 16.36%`, lifts best-effort to **67.43%** Acc1 / **84.67%** Acc2 all-tracks (beating both librosa and aubio on all 998 tracks), and lifts full-track to **67.64%** Acc1 all-tracks / **73.61%** Acc1 answered (`0.48%` median APE; see Section 13).)*
 
-*(Note on runtime: Lumi's `0.352s` strict / `0.390s` best-effort / `0.451s` full-track means include spawning a fresh `./target/release/examples/tempo_decision` OS process and decoding a 44.1 kHz WAV per track across 8 workers; `librosa` and `aubio` run inside persistent Python worker processes with numba JIT warmed up prior to timing. Wall time for 1,000 tracks was 44.1 s for Lumi strict, 48.8 s for Lumi best-effort, 56.5 s for Lumi full-track, 14.0 s for aubio, and 20.1 s for librosa.)*
+*(Note on runtime: NomosLock's `0.352s` strict / `0.390s` best-effort / `0.451s` full-track means include spawning a fresh `./target/release/examples/tempo_decision` OS process and decoding a 44.1 kHz WAV per track across 8 workers; `librosa` and `aubio` run inside persistent Python worker processes with numba JIT warmed up prior to timing. Wall time for 1,000 tracks was 44.1 s for NomosLock strict, 48.8 s for NomosLock best-effort, 56.5 s for NomosLock full-track, 14.0 s for aubio, and 20.1 s for librosa.)*
 
-### Apples-to-Apples Slice: Lumi-Locked (914) vs. Lumi-Abstained (84)
+### Apples-to-Apples Slice: NomosLock-Locked (914) vs. NomosLock-Abstained (84)
 
-Comparing Lumi's answered-only Acc2 (89.50%) directly against librosa's all-tracks Acc2 (83.97%) would hide survivorship bias if Lumi abstained mainly on harder tracks. Scoring all three systems on the **exact same 914-track locked subset** and the **exact same 84-track abstained subset** separates abstention selectivity from tracking accuracy:
+Comparing NomosLock's answered-only Acc2 (89.50%) directly against librosa's all-tracks Acc2 (83.97%) would hide survivorship bias if NomosLock abstained mainly on harder tracks. Scoring all three systems on the **exact same 914-track locked subset** and the **exact same 84-track abstained subset** separates abstention selectivity from tracking accuracy:
 
 | Subset | N | System | Acc1 (±4%) | Acc2 (±4%) | Octave/3x-only misses | Non-Acc2 misses | MAPE | Median APE |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
-| **Lumi-locked tracks** | 914 | Lumi (`tempo_decision`) | **71.77%** (656) | **89.50%** (818) | **162** | **96** | **16.36%** | **0.52%** |
-| **Lumi-locked tracks** | 914 | librosa 1.0.1 | 69.47% (635) | 87.31% (798) | 163 | 116 | 20.93% | 1.66% |
-| **Lumi-locked tracks** | 914 | aubio 0.4.9 | 67.40% (616) | 86.00% (786) | 170 | 128 | 23.53% | 1.63% |
-| **Lumi-abstained tracks** | 84 | Lumi (`tempo_decision`) | 0.00% (0) | 0.00% (0) | — | — | — | — |
-| **Lumi-abstained tracks** | 84 | librosa 1.0.1 | 26.19% (22) | 47.62% (40) | 18 | 44 | 48.74% | 42.63% |
-| **Lumi-abstained tracks** | 84 | aubio 0.4.9 | 25.00% (21) | 39.29% (33) | 12 | 51 | 54.18% | 44.13% |
+| **NomosLock-locked tracks** | 914 | NomosLock (`tempo_decision`) | **71.77%** (656) | **89.50%** (818) | **162** | **96** | **16.36%** | **0.52%** |
+| **NomosLock-locked tracks** | 914 | librosa 1.0.1 | 69.47% (635) | 87.31% (798) | 163 | 116 | 20.93% | 1.66% |
+| **NomosLock-locked tracks** | 914 | aubio 0.4.9 | 67.40% (616) | 86.00% (786) | 170 | 128 | 23.53% | 1.63% |
+| **NomosLock-abstained tracks** | 84 | NomosLock (`tempo_decision`) | 0.00% (0) | 0.00% (0) | — | — | — | — |
+| **NomosLock-abstained tracks** | 84 | librosa 1.0.1 | 26.19% (22) | 47.62% (40) | 18 | 44 | 48.74% | 42.63% |
+| **NomosLock-abstained tracks** | 84 | aubio 0.4.9 | 25.00% (21) | 39.29% (33) | 12 | 51 | 54.18% | 44.13% |
 
 Two facts hold simultaneously:
-1. **Lumi's remaining 84 abstentions are sharply selective toward un-gridable tracks:** on those 84 tracks, librosa falls to **26.19% Acc1 / 42.63% median APE** and aubio falls to **25.00% Acc1 / 44.13% median APE** (37 of the 84 are `classical`).
-2. **On the exact same 914 locked tracks, Lumi now leads both librosa and aubio on every metric:** **Acc1** (`71.77%` vs. `69.47%` / `67.40%`, `+2.30 pts` / `+4.37 pts`), **Acc2** (`89.50%` vs. `87.31%` / `86.00%`), **octave/3×-only misses** (`162` vs. `163` / `170`), **non-Acc2 misses** (`96` vs. `116` / `128`), **MAPE** (`16.36%` vs. `20.93%` / `23.53%`), and **median precision** (`0.52%` vs. `1.66%` / `1.63%`).
+1. **NomosLock's remaining 84 abstentions are sharply selective toward un-gridable tracks:** on those 84 tracks, librosa falls to **26.19% Acc1 / 42.63% median APE** and aubio falls to **25.00% Acc1 / 44.13% median APE** (37 of the 84 are `classical`).
+2. **On the exact same 914 locked tracks, NomosLock now leads both librosa and aubio on every metric:** **Acc1** (`71.77%` vs. `69.47%` / `67.40%`, `+2.30 pts` / `+4.37 pts`), **Acc2** (`89.50%` vs. `87.31%` / `86.00%`), **octave/3×-only misses** (`162` vs. `163` / `170`), **non-Acc2 misses** (`96` vs. `116` / `128`), **MAPE** (`16.36%` vs. `20.93%` / `23.53%`), and **median precision** (`0.52%` vs. `1.66%` / `1.63%`).
 
 ---
 
 ## 5. Per-Genre Breakdown
 
-| Genre | N | Lumi Answered | Lumi Acc1 (All / Ans) | Lumi Acc2 (All / Ans) | librosa Acc1 | librosa Acc2 | aubio Acc1 | aubio Acc2 |
+| Genre | N | NomosLock Answered | NomosLock Acc1 (All / Ans) | NomosLock Acc2 (All / Ans) | librosa Acc1 | librosa Acc2 | aubio Acc1 | aubio Acc2 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | blues | 100 | 95/100 | **70.0%** / 73.7% | **90.0%** / 94.7% | 65.0% | 78.0% | 63.0% | 85.0% |
 | classical | 100 | 63/100 | 20.0% / 31.7% | 34.0% / 54.0% | 41.0% | 54.0% | 24.0% | 38.0% |
@@ -130,7 +130,7 @@ Two facts hold simultaneously:
 | rock | 100 | 98/100 | 73.0% / 74.5% | 86.0% / 87.8% | 75.0% | 90.0% | 77.0% | 89.0% |
 
 Notable per-genre patterns:
-- **Lumi beats both librosa and aubio on all-tracks Acc1 in four genres (`blues` 70.0%, `country` 71.0% [+18 pts ahead of both], `disco` 96.0% [100/100 answered], and `pop` 81.0% [+10–11 pts ahead of both])**, and beats both on answered Acc1 in **seven of ten genres** (`blues`, `country`, `disco`, `hiphop`, `jazz`, `metal`, `pop`).
+- **NomosLock beats both librosa and aubio on all-tracks Acc1 in four genres (`blues` 70.0%, `country` 71.0% [+18 pts ahead of both], `disco` 96.0% [100/100 answered], and `pop` 81.0% [+10–11 pts ahead of both])**, and beats both on answered Acc1 in **seven of ten genres** (`blues`, `country`, `disco`, `hiphop`, `jazz`, `metal`, `pop`).
 - **Downbeat-aware bar-phase lift across backbeat genres (Brief 4 vs. `5da1918`):**
   - `country`: **`+14` Acc1** (`57.0% → 71.0%` all / `58.8% → 73.2%` answered), `0` Acc2 regression.
   - `metal`: **`+7` Acc1** (`48.0% → 55.0%` all / `51.1% → 58.5%` answered), **`+1` Acc2** (`76.0% → 77.0%`).
@@ -146,7 +146,7 @@ Notable per-genre patterns:
 
 Sorted descending by exact-level absolute percentage error (`|est - ref| / ref`) over answered scorable tracks.
 
-### 6.1 Lumi (`tempo_decision`)
+### 6.1 NomosLock (`tempo_decision`)
 
 | # | Track | Genre | Stated BPM | Estimated BPM | Exact Abs % Err | Acc2 Hit? | Ratio (est/ref) |
 |---:|---|---|---:|---:|---:|:---:|---:|
@@ -171,7 +171,7 @@ Sorted descending by exact-level absolute percentage error (`|est - ref| / ref`)
 | 19 | `pop/pop.00049.wav` | pop | 59.01 | 117.96 | 99.9% | yes | 2.00x |
 | 20 | `rock/rock.00001.wav` | rock | 75.31 | 150.54 | 99.9% | yes | 2.00x |
 
-16 of Lumi's 20 largest exact-level errors are exact `2.00×` or `3.00×` Acc2 hits on tracks annotated between 37 and 99 BPM. Five tracks that previously sat in Lumi's worst-20 (`blues.00049`, `pop.00025`, `country.00051`, `pop.00000`, and `blues.00052`) were resolved downward by Round 2 bar-phase arbitration (four of the five directly to exact Acc1 hits).
+16 of NomosLock's 20 largest exact-level errors are exact `2.00×` or `3.00×` Acc2 hits on tracks annotated between 37 and 99 BPM. Five tracks that previously sat in NomosLock's worst-20 (`blues.00049`, `pop.00025`, `country.00051`, `pop.00000`, and `blues.00052`) were resolved downward by Round 2 bar-phase arbitration (four of the five directly to exact Acc1 hits).
 
 ### 6.2 librosa 1.0.1
 
@@ -232,10 +232,10 @@ Note that all three systems independently land at `3.0×` on `reggae.00097`, `co
 ## 7. What This Does and Doesn't Prove
 
 ### What this proves
-- **Real cross-artist, cross-genre benchmark:** Prior `corpus-real/` tests covered a small single-artist set. This run measures Lumi on 998 public tracks across 10 genres and hundreds of artists with standard Gouyon et al. scoring.
+- **Real cross-artist, cross-genre benchmark:** Prior `corpus-real/` tests covered a small single-artist set. This run measures NomosLock on 998 public tracks across 10 genres and hundreds of artists with standard Gouyon et al. scoring.
 - **Leading accuracy and precision across all metrics on locked tracks, and leading Acc1/Acc2 on all-tracks in best-effort and full-track modes:**
-  - When Lumi locks (`914/998` strict), its median exact-level error is **0.52%** (more than 3× tighter than librosa's 1.66% and aubio's 1.63%), and on those exact same 914 tracks Lumi beats both librosa and aubio on **Acc1** (**71.77%** vs. **69.47%** / **67.40%**), **Acc2** (**89.50%** vs. **87.31%** / **86.00%**), **octave/3×-only misses** (**162** vs. **163** / **170**), **non-Acc2 misses** (**96** vs. **116** / **128**), and **MAPE** (**16.36%** vs. **20.93%** / **23.53%**).
-  - Across all 998 scorable tracks (counting abstentions as misses), strict Lumi scores **65.73%** Acc1 / **81.96%** Acc2 (up from `49.60% / 64.33%` at `90b0cca`, `51.90% / 65.93%` at `25f5666`, `61.92% / 80.96%` at `519b4f6`, and `62.73% / 81.76%` at `5da1918`), `--best-effort` reaches **67.43%** Acc1 / **84.67%** Acc2 (`960/998` answered, beating both librosa `65.83% / 83.97%` and aubio `63.83% / 82.06%` across all 998 tracks while still abstaining on 38), and `--full-track` reaches **67.64%** Acc1 / **83.67%** Acc2 (`917/998` answered, **73.61%** Acc1 / **91.06%** Acc2 answered, **0.48%** median APE).
+  - When NomosLock locks (`914/998` strict), its median exact-level error is **0.52%** (more than 3× tighter than librosa's 1.66% and aubio's 1.63%), and on those exact same 914 tracks NomosLock beats both librosa and aubio on **Acc1** (**71.77%** vs. **69.47%** / **67.40%**), **Acc2** (**89.50%** vs. **87.31%** / **86.00%**), **octave/3×-only misses** (**162** vs. **163** / **170**), **non-Acc2 misses** (**96** vs. **116** / **128**), and **MAPE** (**16.36%** vs. **20.93%** / **23.53%**).
+  - Across all 998 scorable tracks (counting abstentions as misses), strict NomosLock scores **65.73%** Acc1 / **81.96%** Acc2 (up from `49.60% / 64.33%` at `90b0cca`, `51.90% / 65.93%` at `25f5666`, `61.92% / 80.96%` at `519b4f6`, and `62.73% / 81.76%` at `5da1918`), `--best-effort` reaches **67.43%** Acc1 / **84.67%** Acc2 (`960/998` answered, beating both librosa `65.83% / 83.97%` and aubio `63.83% / 82.06%` across all 998 tracks while still abstaining on 38), and `--full-track` reaches **67.64%** Acc1 / **83.67%** Acc2 (`917/998` answered, **73.61%** Acc1 / **91.06%** Acc2 answered, **0.48%** median APE).
 - **Remaining headroom:** `classical` rubato abstentions (`37` of the `84` strict abstentions) and ambiguous half-time/double-time perceptual conventions (`114` `0.5×` + `40` `2×` misses, especially reggae one-drop vs. double-time annotations and tracks annotated below 60 BPM or above 178 BPM).
 
 ### What this does not prove
@@ -325,7 +325,7 @@ Row-by-row diff of `tools/benchmark/results/gtzan_lumi.csv` against the pre-arbi
 
 ## 10. Appendix — DP Beat Tracker (Brief 1 of 4: Global Path over Trailing Onset Record)
 
-Added [`DpBeatTracker`](../crates/lumi-core/src/onset_tempo.rs) as a second estimation path inside `TempoDecision` consuming ONLY the existing `AnalysisFrame` onset record (`frame.onsets` kick/snare/hat lanes + `frame.flux` spectral-flux lane; zero analyzer/front-end changes and zero level-scoring changes):
+Added [`DpBeatTracker`](../crates/nomoslock/src/onset_tempo.rs) as a second estimation path inside `TempoDecision` consuming ONLY the existing `AnalysisFrame` onset record (`frame.onsets` kick/snare/hat lanes + `frame.flux` spectral-flux lane; zero analyzer/front-end changes and zero level-scoring changes):
 
 - **Bounded live shape:** runs Viterbi search over a documented trailing window of **`DP_WINDOW_SECONDS = 16.0 s`** resampled to a sample-rate-invariant `50 Hz` (`20 ms`) grid (`DP_REFRESH_INTERVAL = 1.0 s`, `DP_MIN_SPAN_SECONDS = 6.5 s`, silence-cleared after `DP_SILENCE_TIMEOUT = 3.0 s`).
 - **Global-path objective (40–240 BPM):** rewards onset strength at chosen beat times, subtracts a small ghost-beat baseline (`DP_GHOST_BEAT_PENALTY = 0.18`), penalizes unexplained strong interior onsets via $O(1)$ prefix sum (`DP_ORPHAN_PENALTY = 0.22`), and penalizes beat-to-beat period jumps (`DP_DRIFT_PENALTY = 18.0`, `DP_NOMINAL_PENALTY = 3.0`) so slow tempo bends track smoothly without level flips. Continuous `frame.flux` is gated on real discrete onset density (`>= 12` coalesced onsets and `>= 0.80/s`) so periodic vibrato/tremolo/drone probes stay silent.
@@ -355,11 +355,11 @@ Added [`DpBeatTracker`](../crates/lumi-core/src/onset_tempo.rs) as a second esti
 
 ## 11. Appendix — Full-Track File Mode (Brief 2 of 4: Two-Pass Offline Analysis)
 
-Added [`TempoDecision::analyze_track`](../crates/lumi-core/src/onset_tempo.rs) (`tempo_decision --full-track`, benchmark runner `python3 tools/benchmark/run_lumi.py --full-track` → `tools/benchmark/results/gtzan_lumi_fulltrack.csv`) without modifying any code on the live streaming path.
+Added [`TempoDecision::analyze_track`](../crates/nomoslock/src/onset_tempo.rs) (`tempo_decision --full-track`, benchmark runner `python3 tools/benchmark/run_lumi.py --full-track` → `tools/benchmark/results/gtzan_lumi_fulltrack.csv`) without modifying any code on the live streaming path.
 
 ### Intended Consumers
 
-Stage performance, live audio monitoring, and real-time visual sync (Lumi-Dancer live decks, live input in Le'DeviantScope) use the **streaming path** (`TempoDecision::push` / `current`), which locks causally in ~3.8 s from past audio alone. File-based workflows that already have the whole recording on disk — **library scans** (pre-indexing BPM/key metadata) and **DJ beatmatch planning** (Flow desktop/Android transition planning) — use **full-track mode** (`TempoDecision::analyze_track`), trading causal latency for forward/backward cross-examination and a full-record global DP pass.
+Stage performance, live audio monitoring, and real-time visual sync (NomosLock-Dancer live decks, live input in Le'DeviantScope) use the **streaming path** (`TempoDecision::push` / `current`), which locks causally in ~3.8 s from past audio alone. File-based workflows that already have the whole recording on disk — **library scans** (pre-indexing BPM/key metadata) and **DJ beatmatch planning** (Flow desktop/Android transition planning) — use **full-track mode** (`TempoDecision::analyze_track`), trading causal latency for forward/backward cross-examination and a full-record global DP pass.
 
 ### Method & Self-Consistency Rule
 
@@ -379,14 +379,14 @@ Stage performance, live audio monitoring, and real-time visual sync (Lumi-Dancer
    - **Overall:** **63.53%** Acc1 (`634/998`, `+1.61 pts` over streaming `61.92%`), **83.87%** Acc2 (`837/998`, `+2.91 pts` over streaming `80.96%`, `+1.81 pts` ahead of aubio `82.06%`, 1 track behind librosa `83.97%`), **77** abstentions (`-10` vs. streaming `87`), **68.84%** Acc1 / **90.88%** Acc2 answered, **0.55%** median APE.
    - **Transitions vs. streaming strict:** `37` rescued (`+12` Acc1, `+25` Acc2); `27` newly abstained where streaming had only `3` Acc1 (`11.1%`) / `5` Acc2 (`18.5%`) — `22/27` (`81.5%`) were streaming false locks; `86` kept-locked tracks changed `>4%` (`+5` net Acc1, `+7` net Acc2).
    - **Per-genre full-track Acc1 / Acc2 (All):** `blues 73.0%/93.0%` (`99/100`), `classical 19.0%/35.0%` (`56/100`), `country 60.0%/95.0%` (`96/100`), `disco 94.0%/98.0%` (`99/100`), `hiphop 79.0%/87.0%` (`97/100`), `jazz 49.5%/73.7%` (`84/99`), `metal 47.0%/80.0%` (`97/100`), `pop 76.0%/96.0%` (`98/100`), `reggae 64.6%/97.0%` (`98/99`), `rock 73.0%/84.0%` (`97/100`).
-   - **Apples-to-apples slice on the 921 full-track locked tracks:** Lumi-FT **`68.84%` Acc1 / `90.88%` Acc2** (`84` non-Acc2 misses, `0.55%` median APE) vs. librosa `69.06% / 87.19%` (`118` non-Acc2 misses, `1.67%` median APE) and aubio `67.54% / 85.88%` (`130` non-Acc2 misses, `1.63%` median APE). On the 77 tracks where Lumi-FT abstains, librosa scores `27.27%` Acc1 (`44.74%` median APE) and aubio scores `19.48%` Acc1 (`54.80%` median APE).
+   - **Apples-to-apples slice on the 921 full-track locked tracks:** NomosLock-FT **`68.84%` Acc1 / `90.88%` Acc2** (`84` non-Acc2 misses, `0.55%` median APE) vs. librosa `69.06% / 87.19%` (`118` non-Acc2 misses, `1.67%` median APE) and aubio `67.54% / 85.88%` (`130` non-Acc2 misses, `1.63%` median APE). On the 77 tracks where NomosLock-FT abstains, librosa scores `27.27%` Acc1 (`44.74%` median APE) and aubio scores `19.48%` Acc1 (`54.80%` median APE).
    - **Spot-rerun determinism check:** 25 tracks sampled across the manifest matched `25/25` identically (`0` mismatches).
 
 ---
 
 ## 12. Appendix — Phase-Domain Onset Channel (Brief 3 of 4: Per-Band Weighted Phase Deviation)
 
-Added **Path 5** (per-band weighted phase-deviation soft-attack detection in the family of **Benetos & Stylianou, 2010**) inside [`BandAnalyzer`](../crates/lumi-core/src/band_analyzer.rs) with **zero decision-layer changes** (`onset_tempo.rs` untouched), **zero new dependencies** (std-only, zero heap allocations inside `analyze`), and **strictly no SuperFlux** (no neighbour-bin maximum filter anywhere — respecting `docs/research-timbre-degradation-2026-12-19.md` so didgeridoo formants and khoomei overtone steps stay intact).
+Added **Path 5** (per-band weighted phase-deviation soft-attack detection in the family of **Benetos & Stylianou, 2010**) inside [`BandAnalyzer`](../crates/nomoslock/src/band_analyzer.rs) with **zero decision-layer changes** (`onset_tempo.rs` untouched), **zero new dependencies** (std-only, zero heap allocations inside `analyze`), and **strictly no SuperFlux** (no neighbour-bin maximum filter anywhere — respecting `docs/research-timbre-degradation-2026-12-19.md` so didgeridoo formants and khoomei overtone steps stay intact).
 
 ### Method & Lane Coalescing Discipline
 
@@ -425,7 +425,7 @@ Added **Path 5** (per-band weighted phase-deviation soft-attack detection in the
 
 ## 13. Appendix — Level Arbitration Round 2 (Brief 4 of 4: Downbeat-Aware Bar-Phase Scoring)
 
-Extended [`TempoDecision::arbitrate_level`](../crates/lumi-core/src/onset_tempo.rs) with **bar-phase / downbeat scoring** parameterized by configured [`Meter`] (`beats_per_bar`, default 4 via `Meter::default()`, never hard-coded 4; exposed via `TempoDecision::with_meter`, `meter`, `set_meter`, and `analyze_track_with_meter`), with **zero front-end changes** (`band_analyzer.rs` untouched), **zero DP changes** (`DpBeatTracker` untouched), and **zero coverage/lock-voting changes** (`OnsetTempoTracker`, `votes`, `locked`, `best_effort`, and `reconcile_full_track_passes` untouched).
+Extended [`TempoDecision::arbitrate_level`](../crates/nomoslock/src/onset_tempo.rs) with **bar-phase / downbeat scoring** parameterized by configured [`Meter`] (`beats_per_bar`, default 4 via `Meter::default()`, never hard-coded 4; exposed via `TempoDecision::with_meter`, `meter`, `set_meter`, and `analyze_track_with_meter`), with **zero front-end changes** (`band_analyzer.rs` untouched), **zero DP changes** (`DpBeatTracker` untouched), and **zero coverage/lock-voting changes** (`OnsetTempoTracker`, `votes`, `locked`, `best_effort`, and `reconcile_full_track_passes` untouched).
 
 ### Method, Meter Generality, and Triplet-Family Meter Math
 

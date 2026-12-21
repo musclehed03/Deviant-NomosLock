@@ -25,7 +25,7 @@ RESULTS_DIR = REPO_ROOT / "tools" / "benchmark" / "results"
 PREPARE_REPORT = REPO_ROOT / "tools" / "benchmark" / "data" / "prepare_report.json"
 
 SYSTEMS = [
-    ("Lumi (`tempo_decision`)", "gtzan_lumi.csv"),
+    ("NomosLock (`tempo_decision`)", "gtzan_lumi.csv"),
     ("librosa 1.0.1", "gtzan_librosa.csv"),
     ("aubio 0.4.9", "gtzan_aubio.csv"),
 ]
@@ -86,7 +86,7 @@ def summarize() -> None:
     by_genre = {label: aggregate_by_genre(rows) for label, (rows, _, _) in loaded.items()}
     genres = sorted(next(iter(by_genre.values())).keys())
     print(
-        "| Genre | N | Lumi Ans | Lumi Acc1 (All / Ans) | Lumi Acc2 (All / Ans) | "
+        "| Genre | N | NomosLock Ans | NomosLock Acc1 (All / Ans) | NomosLock Acc2 (All / Ans) | "
         "librosa Acc1 | librosa Acc2 | aubio Acc1 (All / Ans) | aubio Acc2 (All / Ans) |"
     )
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")

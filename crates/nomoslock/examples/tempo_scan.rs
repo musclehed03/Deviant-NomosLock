@@ -11,11 +11,11 @@ use std::fs;
 use std::path::Path;
 use std::process;
 
-use lumi_core::analyzer::Analyzer;
-use lumi_core::band_analyzer::BandAnalyzer;
-use lumi_core::input::PcmBlock;
-use lumi_core::onset_tempo::OnsetTempoTracker;
-use lumi_core::tempo::TempoTracker;
+use nomoslock::analyzer::Analyzer;
+use nomoslock::band_analyzer::BandAnalyzer;
+use nomoslock::input::PcmBlock;
+use nomoslock::onset_tempo::OnsetTempoTracker;
+use nomoslock::tempo::TempoTracker;
 
 const BLOCK_FRAMES: usize = 1024;
 

@@ -1,7 +1,7 @@
-//! Lumi-Core Engine — the shared beat and audio-intelligence core.
+//! Deviant NomosLock Engine — the shared beat and audio-intelligence core.
 //!
 //! One Rust core that every Dollhouse Deviants host binds to:
-//! Le'DeviantScope, Lumi-Dancer, Flow (desktop + Android).
+//! Le'DeviantScope, NomosLock-Dancer, Flow (desktop + Android).
 //!
 //! The engine is a *brain*: it reads audio and decides. Audio execution
 //! (EQ/gain application, crossfade execution, upscaling, bit-perfect

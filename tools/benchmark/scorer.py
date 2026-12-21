@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gouyon et al. (2006) tempo benchmark scorer for Lumi-Core.
+"""Gouyon et al. (2006) tempo benchmark scorer for Deviant NomosLock.
 
 Metrics:
   - Accuracy1 (Acc1): |est - ref| / ref <= 0.04 (exact metrical level).

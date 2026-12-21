@@ -4,15 +4,15 @@ Set: 18 Kevin MacLeod tracks (CC BY 4.0, incompetech.com), publisher-stated
 BPM from the official `pieces.json` catalog. Cross-checked with librosa
 (feature.tempo) and aubio (tempo) — for 13 of 18, both agree with the
 stated BPM within ~3, so the stated values are trustworthy ground truth
-for the driving set. Lumi numbers are from `examples/tempo_scan.rs`
+for the driving set. NomosLock numbers are from `examples/tempo_scan.rs`
 (Baxter's harness): the tracker polled continuously like a real host;
 "median lock" is the median of confident estimates, "coverage" is the
 share of the track's runtime that held any confident lock.
 
-| Track | Stated | librosa | aubio | Lumi median | Coverage | Verdict |
+| Track | Stated | librosa | aubio | NomosLock median | Coverage | Verdict |
 |---|---|---|---|---|---|---|
-| EDM Detection Mode | 128 | 129.2 | 129.8 | **128.00** | 83% | Lumi best in field |
-| Raving Energy (faster) | 134 | 136.0 | 136.0 | **134.02** | 79% | Lumi best in field |
+| EDM Detection Mode | 128 | 129.2 | 129.8 | **128.00** | 83% | NomosLock best in field |
+| Raving Energy (faster) | 134 | 136.0 | 136.0 | **134.02** | 79% | NomosLock best in field |
 | Aggressor | 150 | 152.0 | 152.6 | 150.00 | 5% | Right value, starved coverage |
 | Cipher | 150 | 152.0 | 152.3 | 149.96 | 17% | Right value, low coverage |
 | Adventures in Adventureland | 135 | 136.0 | 139.6 | 136.39 | 4% | Right value, starved coverage |
@@ -32,7 +32,7 @@ share of the track's runtime that held any confident lock.
 
 ## Diagnosis (Baxter)
 
-1. **When Lumi locks on driving music, it is the most accurate detector
+1. **When NomosLock locks on driving music, it is the most accurate detector
    in the field** (128.00 and 134.02 against two ~+1.5-off rivals, at
    79–83% coverage). The core approach is sound.
 2. **Coverage is the biggest gap.** Several correct-value tracks lock

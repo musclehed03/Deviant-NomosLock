@@ -10,10 +10,10 @@ use std::fs;
 use std::path::Path;
 use std::process;
 
-use lumi_core::input::PcmBlock;
-use lumi_core::key::{Mode, MusicalKey, PitchClass};
-use lumi_core::key_detector::KeyDecision;
-use lumi_core::types::Confidence;
+use nomoslock::input::PcmBlock;
+use nomoslock::key::{Mode, MusicalKey, PitchClass};
+use nomoslock::key_detector::KeyDecision;
+use nomoslock::types::Confidence;
 
 const BLOCK_FRAMES: usize = 1024;
 

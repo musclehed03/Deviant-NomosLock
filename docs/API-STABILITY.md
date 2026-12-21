@@ -1,4 +1,4 @@
-# Lumi-Core Engine — v1 API stability
+# Deviant NomosLock Engine — v1 API stability
 
 **Frozen 2026-12-21 by Sonja's decision.** This is the v1.0.0 contract
 surface: the types and entry points consumers (Le'DeviantScope, the Deviant

@@ -5,18 +5,18 @@ use std::f32::consts::TAU;
 use std::fs;
 use std::path::Path;
 
-use lumi_core::clock::SongClock;
-use lumi_core::cue::{Cue, CueId, CueScheduler, LatePolicy, MusicalCueScheduler};
-use lumi_core::input::{EnergyFrame, PcmBlock};
-use lumi_core::latency::{
+use nomoslock::clock::SongClock;
+use nomoslock::cue::{Cue, CueId, CueScheduler, LatePolicy, MusicalCueScheduler};
+use nomoslock::input::{EnergyFrame, PcmBlock};
+use nomoslock::latency::{
     detect_click_onsets_pcm, estimate_offset_against_grid, estimate_offset_from_pairs,
     CalibrationFailure, CalibrationState, HostCalibrationSession, LatencyCalibrator,
 };
-use lumi_core::modulation::{
+use nomoslock::modulation::{
     EnvelopeFollower, LfoWaveform, ModCaps, ModRoute, ModSource, ModulationBus, MusicalLfo,
     MusicalRate, ParamId, Polarity, SignalKind,
 };
-use lumi_core::types::{Meter, Seconds};
+use nomoslock::types::{Meter, Seconds};
 
 const SR: u32 = 44_100;
 

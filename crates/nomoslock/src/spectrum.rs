@@ -3,7 +3,7 @@
 //!
 //! ## Locked shared 31-band definition (20 Hz–20 kHz)
 //!
-//! Every product in the Dollhouse Deviants family (Lumi-Core spectrum analysis,
+//! Every product in the Dollhouse Deviants family (Deviant NomosLock spectrum analysis,
 //! DeviantScope's spectrum display, and Flow's 31-band EQ) shares ONE
 //! log-spaced band layout over `[20 Hz, 20_000 Hz]` (the EasyEffects
 //! logarithmic scale mapping, reimplemented clean-room from the mathematics):

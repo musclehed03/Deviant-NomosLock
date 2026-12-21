@@ -11,7 +11,7 @@
 //! - Beats-per-bar comes from [`Meter`], never a hard-coded 4.
 //! - Manual beat offset (in beats) and fine adjustment (in milliseconds)
 //!   are separate controls, matching the host UIs in DeviantScope and
-//!   Lumi-Dancer.
+//!   NomosLock-Dancer.
 
 use crate::types::{Meter, Seconds};
 

@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lumi_core::input::PcmBlock;
-use lumi_core::spectrum::{
+use nomoslock::input::PcmBlock;
+use nomoslock::spectrum::{
     apply_eq_to_spectrum, distance_to_target_db, suggest_auto_eq, verify_eq_upgrade,
     verify_upgrade, OriginClass, QualityReport, SpectrumAnalyzer, AUTO_EQ_MAX_ADJACENT_STEP_DB,
     AUTO_EQ_MAX_GAIN_DB, EQ_BANDS,

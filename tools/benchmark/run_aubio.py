@@ -7,8 +7,8 @@ Uses the exact Dec 19 cross-check call pattern:
     ... collect beat times o.get_last_s() ...
     bpm = float(np.median(60.0 / np.diff(beats)))
 
-Run with ~/lumi-venv/bin/python3:
-    ~/lumi-venv/bin/python3 tools/benchmark/run_aubio.py --workers 8
+Run with ~/nomoslock-venv/bin/python3:
+    ~/nomoslock-venv/bin/python3 tools/benchmark/run_aubio.py --workers 8
 """
 
 import argparse

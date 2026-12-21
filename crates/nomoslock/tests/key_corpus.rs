@@ -15,9 +15,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lumi_core::input::PcmBlock;
-use lumi_core::key::{KeyTracker, Mode, MusicalKey, PitchClass};
-use lumi_core::key_detector::{ChromaKeyTracker, KeyDecision};
+use nomoslock::input::PcmBlock;
+use nomoslock::key::{KeyTracker, Mode, MusicalKey, PitchClass};
+use nomoslock::key_detector::{ChromaKeyTracker, KeyDecision};
 
 const BLOCK_FRAMES: usize = 1024;
 
