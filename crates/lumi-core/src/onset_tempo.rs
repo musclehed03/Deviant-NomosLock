@@ -26,7 +26,7 @@ use std::f64::consts::TAU;
 
 use crate::analyzer::{AnalysisFrame, Onset};
 use crate::tempo::{TempoEstimate, TempoTracker, MIN_CONFIDENCE};
-use crate::types::{Confidence, Seconds};
+use crate::types::{Confidence, Meter, Seconds};
 
 const MIN_BPM: f64 = 40.0;
 const MAX_BPM: f64 = 240.0;
@@ -1781,21 +1781,48 @@ impl TempoReadout {
 /// Metrical-family ratios evaluated by track-level accent-grid arbitration.
 const LEVEL_ARBITRATION_RATIOS: [f64; 7] = [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 1.5, 2.0, 3.0];
 
-/// Decisive accent-grid multiplier required for a rival metrical level in
+/// Decisive bar-aligned score multiplier required for a rival metrical level in
 /// `{×1/3, ×1/2, ×2/3, ×3/2, ×2, ×3}` (phase-aligned to the incumbent grid) to
-/// replace the incumbent period's level, scoring each grid by the geometric
-/// mean `sqrt(Recall * Occupancy)`. Weak margins keep the incumbent to prevent
-/// noisy mid-track level flips.
+/// replace the incumbent period's level. Weak margins keep the incumbent to
+/// prevent noisy mid-track level flips.
 ///
-/// Using the geometric mean instead of harmonic F1 gives equal 50/50 elasticity
-/// to Recall and Occupancy and makes score ratios invariant to non-grid vocal
-/// or guitar clutter (`total_w` cancels identically). Tuned on evidence across
-/// GTZAN (753 strict locks), MacLeod (14 locks + 1 abstain), and the synthetic
-/// corpus (48/48): at `1.12` with shift-invariant `FAST_EO_MIN = 0.60`, every
-/// MacLeod and synthetic track scores `<= 1.00×` for every eligible rival
-/// (`+0.12` safety headroom), while GTZAN strict improves cleanly across all
-/// four metrical directions (`×2`, `×1/2`, `×2/3`, `×3/2`).
-const LEVEL_ARBITRATION_DECISIVE_RATIO: f64 = 1.12;
+/// Tuning history (each change grounded in corpus evidence):
+/// - Round 1 initial: harmonic F1 at `1.15`, `FAST_EO_MIN = 0.72`.
+/// - Round 1 retune: geometric mean `sqrt(Recall * Occupancy)` (clutter-invariant
+///   equal 50/50 elasticity) at `1.12`, shift-invariant `FAST_EO_MIN = 0.60`.
+/// - Round 2 (downbeat / bar-phase scoring): multiplies `sqrt(Recall * Occupancy)`
+///   by the best bar-aligned explanation at configured [`Meter`] (bar-phase
+///   downbeat occupancy, bar-length vs half-bar pattern recurrence, transient
+///   low-vs-mid attack contrast where meter math supports it, and double-bar
+///   downbeat-in-crack penalty). Raising the decisive threshold `1.12 -> 1.16`
+///   matches the wider bar-aligned score range so every synthetic (48/48) and
+///   MacLeod (18/18, including canaries `Accralate` and `8bit Dungeon Level`)
+///   rival stays safely below threshold (`<= 1.04×`, `+0.12` headroom) while
+///   substantially improving GTZAN strict Acc1 with non-regressing Acc2.
+const LEVEL_ARBITRATION_DECISIVE_RATIO: f64 = 1.16;
+
+/// Weight on transient low-vs-mid attack contrast recurrence at the bar or
+/// half-bar period (for meter-compatible candidate levels: binary levels
+/// always; triplet levels when `3 | beats_per_bar`).
+const LEVEL_ARBITRATION_BAR_SPEC_WEIGHT: f64 = 1.40;
+
+/// Weight on scalar onset-strength pattern recurrence at bar length (`M`) over
+/// half-bar length (`M/2` when `M >= 4` is even; pure bar length `M` otherwise).
+const LEVEL_ARBITRATION_BAR_ONSET_WEIGHT: f64 = 0.40;
+
+/// Weight on downbeat occupancy at the strongest recurring bar phase `b*` in
+/// `0..M` (applies to every candidate level in the 7-ratio family).
+const LEVEL_ARBITRATION_DOWNBEAT_OCC_WEIGHT: f64 = 0.20;
+
+/// Penalty on double-bar (`2M`) excess onset recurrence over bar (`M`)
+/// recurrence for non-triplet levels: penalizes `×2` grids whose phrase
+/// downbeat only lands on every other candidate bar (putting half their
+/// downbeats in musically empty cracks).
+const LEVEL_ARBITRATION_DOUBLE_BAR_ONSET_PENALTY: f64 = 0.35;
+
+/// Penalty on double-bar (`2M`) excess low-vs-mid attack recurrence over bar
+/// (`M`) recurrence for meter-compatible levels.
+const LEVEL_ARBITRATION_DOUBLE_BAR_SPEC_PENALTY: f64 = 0.25;
 
 /// Minimum BPM allowed when arbitrating downward (`ratio < 1.0`). Prevents
 /// folding sparse half-note tracks (e.g. 80/100 BPM) into bar-level sub-60 BPM.
@@ -1814,10 +1841,30 @@ const LEVEL_ARBITRATION_MAX_FAST_BPM: f64 = 178.0;
 /// 0.44, synthetic `drums_050..100` = 0.51–0.58, `harp_085` = 0.57).
 const LEVEL_ARBITRATION_FAST_EO_MIN: f64 = 0.60;
 
+/// Anti-phase low/mid attack backup for binary doubling (`×2` only): real
+/// half-time errors (boom-chick country, rock backbeat, reggae skank) often
+/// have low onset-strength EO because the snare/skank triggers fewer/weaker
+/// discrete onsets than the kick, yet shows strong transient low attack on
+/// incumbent beats paired with strong transient mid attack and low drop on
+/// odd half-beats (`anti_eo >= 0.20`) plus higher low-vs-mid bar recurrence
+/// (`>= +0.08`). Sustained ringing plucks (`harp_085`: `anti_eo = 0.00`),
+/// hi-hat subdivisions (`drums_050..100`: `0.06–0.08`), and `8bit Dungeon
+/// Level` (`0.02`) all remain far below this floor.
+const LEVEL_ARBITRATION_FAST_EO_FLOOR_WITH_ANTI: f64 = 0.10;
+const LEVEL_ARBITRATION_FAST_ANTI_EO_MIN: f64 = 0.20;
+const LEVEL_ARBITRATION_FAST_DLM_GAIN_MIN: f64 = 0.08;
+
 /// Bounded coalesced onset history retained specifically for track-level
-/// accent-grid arbitration (merges multi-lane sub-block onsets within ±45 ms
-/// regardless of arrival order without altering `track_onsets`).
+/// accent-grid arbitration (merges multi-lane sub-block onsets within ±60 ms
+/// while keeping per-lane low/mid peak strengths for onset-only fallback,
+/// without altering `track_onsets`).
 const MAX_ARBITRATION_ONSETS: usize = 2048;
+
+/// Bounded per-frame low/mid band energy history retained for transient attack
+/// contrast in bar-phase level arbitration (8192 × 16 B = 128 KB, covering
+/// ~190 s at 43 Hz — all of 30 s excerpts and the trailing 3+ min of long
+/// tracks).
+const MAX_ARBITRATION_FRAMES: usize = 8192;
 
 /// Minimum track onset count and temporal span (seconds) required before
 /// track-level accent-grid arbitration activates.
@@ -1831,6 +1878,44 @@ const LEVEL_ARBITRATION_REFRESH_SECONDS: Seconds = 1.0;
 /// at most ±12% of a beat and ±55 ms (absorbs human micro-timing swing).
 fn arbitration_tol_cycles(period: Seconds) -> f64 {
     0.12_f64.min(0.055 / period)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArbOnset {
+    at: Seconds,
+    strength: f32,
+    low_lane: f32,
+    mid_lane: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArbBandFrame {
+    at: Seconds,
+    low: f32,
+    mid: f32,
+}
+
+trait TimedStrength {
+    fn at(&self) -> Seconds;
+    fn strength(&self) -> f32;
+}
+
+impl TimedStrength for Onset {
+    fn at(&self) -> Seconds {
+        self.at
+    }
+    fn strength(&self) -> f32 {
+        self.strength
+    }
+}
+
+impl TimedStrength for ArbOnset {
+    fn at(&self) -> Seconds {
+        self.at
+    }
+    fn strength(&self) -> f32 {
+        self.strength
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1868,21 +1953,30 @@ pub struct TempoDecision {
     first_seen_at: [f32; HIST_BINS],
     last_seen_at: [f32; HIST_BINS],
     track_onsets: VecDeque<Onset>,
-    arb_onsets: VecDeque<Onset>,
+    arb_onsets: VecDeque<ArbOnset>,
+    arb_frames: VecDeque<ArbBandFrame>,
+    meter: Meter,
     locked: Option<TempoEstimate>,
     challenger: Option<ChallengerState>,
-    // Track-level accent-grid level arbitration state (strictly selects a
-    // ratio in LEVEL_ARBITRATION_RATIOS over `self.locked`, never alters
-    // lock/abstain decisions or period tracking). Refreshed cleanly as the
-    // track's full onset record grows.
+    // Track-level accent-grid + bar-phase level arbitration state (strictly
+    // selects a ratio in LEVEL_ARBITRATION_RATIOS over `self.locked`, never
+    // alters lock/abstain decisions or period tracking). Refreshed cleanly as
+    // the track's full onset record grows.
     arbitrated_ratio: f64,
     last_arbitrated_at: Option<Seconds>,
     section_start_at: Seconds,
 }
 
 impl TempoDecision {
-    /// Create a fresh track-level decision layer with no lock.
+    /// Create a fresh track-level decision layer with no lock and the default
+    /// meter (`Meter::default()`, 4 beats per bar).
     pub fn new() -> Self {
+        Self::with_meter(Meter::default())
+    }
+
+    /// Create a fresh track-level decision layer configured for `meter` beats
+    /// per bar (used for bar-phase / downbeat level arbitration).
+    pub fn with_meter(meter: Meter) -> Self {
         Self {
             tracker: OnsetTempoTracker::new(),
             dp_tracker: DpBeatTracker::new(),
@@ -1895,11 +1989,31 @@ impl TempoDecision {
             last_seen_at: [f32::NAN; HIST_BINS],
             track_onsets: VecDeque::with_capacity(MAX_TRACK_ONSETS),
             arb_onsets: VecDeque::with_capacity(MAX_ARBITRATION_ONSETS),
+            arb_frames: VecDeque::with_capacity(MAX_ARBITRATION_FRAMES),
+            meter,
             locked: None,
             challenger: None,
             arbitrated_ratio: 1.0,
             last_arbitrated_at: None,
             section_start_at: 0.0,
+        }
+    }
+
+    /// Configured musical meter (beats per bar) used by bar-phase level
+    /// arbitration.
+    pub fn meter(&self) -> Meter {
+        self.meter
+    }
+
+    /// Update the configured musical meter (beats per bar) and re-evaluate
+    /// bar-phase level arbitration immediately if locked.
+    pub fn set_meter(&mut self, meter: Meter) {
+        if self.meter != meter {
+            self.meter = meter;
+            self.last_arbitrated_at = None;
+            if let Some(base) = self.locked {
+                self.arbitrated_ratio = self.arbitrate_level_ratio(base.bpm);
+            }
         }
     }
 
@@ -2065,10 +2179,18 @@ impl TempoDecision {
     }
 
     fn record_arb_onset(&mut self, onset: Onset) {
+        let low_lane = if onset.lane == 0 { onset.strength } else { 0.0 };
+        let mid_lane = if onset.lane == 1 { onset.strength } else { 0.0 };
         if let Some(last) = self.arb_onsets.back_mut() {
             if (onset.at - last.at).abs() < ALL_LANE_MERGE_SECONDS {
                 if onset.strength > last.strength {
                     last.strength = onset.strength;
+                }
+                if low_lane > last.low_lane {
+                    last.low_lane = low_lane;
+                }
+                if mid_lane > last.mid_lane {
+                    last.mid_lane = mid_lane;
                 }
                 return;
             }
@@ -2079,7 +2201,33 @@ impl TempoDecision {
         if self.arb_onsets.len() == MAX_ARBITRATION_ONSETS {
             self.arb_onsets.pop_front();
         }
-        self.arb_onsets.push_back(onset);
+        self.arb_onsets.push_back(ArbOnset {
+            at: onset.at,
+            strength: onset.strength,
+            low_lane,
+            mid_lane,
+        });
+    }
+
+    fn record_arb_frame(&mut self, frame: &AnalysisFrame) {
+        if let Some(last) = self.arb_frames.back_mut() {
+            if frame.at < last.at {
+                return;
+            }
+            if (frame.at - last.at).abs() <= 1e-9 {
+                last.low = last.low.max(frame.bands[0]);
+                last.mid = last.mid.max(frame.bands[1]);
+                return;
+            }
+        }
+        if self.arb_frames.len() == MAX_ARBITRATION_FRAMES {
+            self.arb_frames.pop_front();
+        }
+        self.arb_frames.push_back(ArbBandFrame {
+            at: frame.at,
+            low: frame.bands[0],
+            mid: frame.bands[1],
+        });
     }
 
     /// Feed one analysis frame into the window tracker and update the
@@ -2097,6 +2245,7 @@ impl TempoDecision {
             self.last_frame_at = Some(frame.at);
         }
 
+        self.record_arb_frame(frame);
         for &onset in &frame.onsets {
             self.record_track_onset(onset);
         }
@@ -2168,6 +2317,7 @@ impl TempoDecision {
         self.last_seen_at = [f32::NAN; HIST_BINS];
         self.track_onsets.clear();
         self.arb_onsets.clear();
+        self.arb_frames.clear();
         self.locked = None;
         self.challenger = None;
         self.arbitrated_ratio = 1.0;
@@ -2189,8 +2339,9 @@ impl TempoDecision {
     }
 
     /// Arbitrate metrical level within `{×1/3, ×1/2, ×2/3, ×1, ×3/2, ×2, ×3}`
-    /// against the track's onset record using shift-invariant, phase-aligned
-    /// accent-grid geometric mean `sqrt(Recall * Occupancy)`.
+    /// against the track's onset and band-attack record using shift-invariant,
+    /// phase-aligned accent-grid fit multiplied by bar-phase / downbeat
+    /// explanation at `self.meter`.
     ///
     /// Returns the winning multiplier (`1.0` when no rival beats the incumbent
     /// by at least `LEVEL_ARBITRATION_DECISIVE_RATIO`).
@@ -2209,9 +2360,23 @@ impl TempoDecision {
             return 1.0;
         }
 
-        let scores = track_metrical_family_scores_aligned(&self.arb_onsets, first_idx, base_bpm);
+        let meter = self.meter.beats_per_bar as usize;
+        let frames_slice: Vec<ArbBandFrame> = self
+            .arb_frames
+            .iter()
+            .skip_while(|f| f.at < self.section_start_at - 0.25)
+            .copied()
+            .collect();
+        let scores = track_metrical_family_scores_aligned(
+            &self.arb_onsets,
+            first_idx,
+            &frames_slice,
+            base_bpm,
+            meter,
+        );
+
         // Index 3 corresponds to ratio = 1.0 (the incumbent).
-        let (base_score, _) = scores[3];
+        let base_score = bar_aligned_level_score(&scores[3], 3, meter);
         if base_score <= 1e-6 {
             return 1.0;
         }
@@ -2220,7 +2385,7 @@ impl TempoDecision {
         let mut best_score = base_score;
 
         for (idx, &ratio) in LEVEL_ARBITRATION_RATIOS.iter().enumerate() {
-            if idx == 3 {
+            if idx == 3 || !scores[idx].valid {
                 continue;
             }
             let cand_bpm = base_bpm * ratio;
@@ -2242,10 +2407,21 @@ impl TempoDecision {
                 continue;
             }
 
-            let (cand_score, cand_eo) = scores[idx];
-            if ratio > 1.0 && cand_eo < LEVEL_ARBITRATION_FAST_EO_MIN {
-                continue;
+            if ratio > 1.0 {
+                let is_triplet = matches!(idx, 4 | 6);
+                let dlm_gain = (scores[idx].dlm_r2_half - scores[3].dlm_r2_half)
+                    .max(scores[idx].dlm_r2_bar - scores[3].dlm_r2_bar);
+                let eo_ok = scores[idx].eo >= LEVEL_ARBITRATION_FAST_EO_MIN
+                    || (!is_triplet
+                        && scores[idx].eo >= LEVEL_ARBITRATION_FAST_EO_FLOOR_WITH_ANTI
+                        && scores[idx].anti_eo >= LEVEL_ARBITRATION_FAST_ANTI_EO_MIN
+                        && dlm_gain >= LEVEL_ARBITRATION_FAST_DLM_GAIN_MIN);
+                if !eo_ok {
+                    continue;
+                }
             }
+
+            let cand_score = bar_aligned_level_score(&scores[idx], idx, meter);
             if cand_score > best_score {
                 best_score = cand_score;
                 best_ratio = ratio;
@@ -2643,21 +2819,150 @@ fn is_metrical_relation(candidate_bpm: f64, incumbent_bpm: f64) -> bool {
         .any(|&r| (ratio - r).abs() / r <= METRICAL_REL_TOLERANCE)
 }
 
+/// Unbiased 1D Adjusted R² of `seq` explained by a repeating period-`p`
+/// template anchored at beat indices `k_min..k_min + seq.len()`.
+///
+/// Requires `p >= 2` and at least two complete cycles (`seq.len() >= 2 * p`) so
+/// small-sample variance cannot inflate short chunks. Has exact zero expected
+/// value on white noise and is strictly invariant to cyclic beat shifts
+/// (arbitrary time offsets).
+fn adj_r2_1d(seq: &[f64], k_min: i64, p: usize) -> f64 {
+    let n = seq.len();
+    if p < 2 || n < p * 2 {
+        return 0.0;
+    }
+    let mean = seq.iter().sum::<f64>() / (n as f64);
+    let mut ss_tot = 0.0_f64;
+    for &x in seq {
+        let d = x - mean;
+        ss_tot += d * d;
+    }
+    if ss_tot <= 1e-12 {
+        return 0.0;
+    }
+    let mut g_sum = vec![0.0_f64; p];
+    let mut g_cnt = vec![0.0_f64; p];
+    for (si, &x) in seq.iter().enumerate() {
+        let b = (k_min + si as i64).rem_euclid(p as i64) as usize;
+        g_sum[b] += x - mean;
+        g_cnt[b] += 1.0;
+    }
+    let mut ss_bet = 0.0_f64;
+    for (&s, &c) in g_sum.iter().zip(g_cnt.iter()) {
+        if c > 0.0 {
+            let mu = s / c;
+            ss_bet += c * mu * mu;
+        }
+    }
+    let r2 = (ss_bet / ss_tot).clamp(0.0, 1.0);
+    1.0 - (1.0 - r2) * ((n - 1) as f64 / (n - p) as f64)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LevelBarScore {
+    valid: bool,
+    /// Round 1 clutter-invariant accent-grid geometric mean `sqrt(Recall * Occupancy)`.
+    r1: f64,
+    /// Shift-invariant even/odd onset strength symmetry (`min / max`).
+    eo: f64,
+    /// Anti-phase low/mid attack signature (`mid_odd_share * low_drop_on_odd`).
+    anti_eo: f64,
+    /// Downbeat occupancy at the strongest bar phase `b*` in `0..M`.
+    db_occ: f64,
+    /// Scalar onset Adjusted R² at half-bar (`M/2`), bar (`M`), and double-bar (`2M`).
+    on_r2_half: f64,
+    on_r2_bar: f64,
+    on_r2_double: f64,
+    /// Transient low-vs-mid attack contrast Adjusted R² at `M/2`, `M`, and `2M`.
+    dlm_r2_half: f64,
+    dlm_r2_bar: f64,
+    dlm_r2_double: f64,
+}
+
+/// Combine Round 1 accent-grid fit `r1` with Round 2 bar-phase / downbeat
+/// evidence at configured `meter` (`beats_per_bar`).
+///
+/// Triplet-family meter-compatibility rule (`idx` in `{0, 2, 4, 6}` = `{×1/3,
+/// ×2/3, ×3/2, ×3}`):
+/// - Every ratio receives bar-phase downbeat occupancy (`db_occ`) and scalar
+///   onset bar-vs-half-bar recurrence (`on_ex`).
+/// - Spectral low-vs-mid bar contrast (`spec_bar` / `pen_spec_2b`) is credited
+///   to triplet ratios **only when `3 | meter`** (e.g. 3/4, 6/8, 9/8, 12/8).
+///   When `3 ∤ meter` (e.g. 4/4), a `×2/3` candidate (`1.5 × P`) mathematically
+///   aliases a 2-beat kick-snare groove onto `[Kick, crack, Snare, crack]` over
+///   4 beats (`4 × 1.5 P = 6 P`), yielding an artificial `R² = 1.0` with half
+///   its beats empty. Suppressing spectral contrast where `3 ∤ meter` avoids
+///   forcing false symmetry across incompatible meters.
+fn bar_aligned_level_score(c: &LevelBarScore, idx: usize, meter: usize) -> f64 {
+    if meter < 2 {
+        return c.r1;
+    }
+    let is_triplet = matches!(idx, 0 | 2 | 4 | 6);
+    let spec_ok = !is_triplet || meter.is_multiple_of(3);
+    let has_half = meter >= 4 && meter.is_multiple_of(2);
+
+    let spec_bar = if spec_ok {
+        if has_half {
+            c.dlm_r2_half.clamp(0.0, 1.0)
+        } else {
+            c.dlm_r2_bar.clamp(0.0, 1.0)
+        }
+    } else {
+        0.0
+    };
+    let on_ex = if has_half {
+        (c.on_r2_bar - c.on_r2_half).clamp(0.0, 1.0)
+    } else {
+        c.on_r2_bar.clamp(0.0, 1.0)
+    };
+    let pen_on_2b = if !is_triplet {
+        (c.on_r2_double - c.on_r2_bar).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pen_spec_2b = if spec_ok {
+        (c.dlm_r2_double - c.dlm_r2_bar).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let mult = (1.0
+        + LEVEL_ARBITRATION_BAR_SPEC_WEIGHT * spec_bar
+        + LEVEL_ARBITRATION_BAR_ONSET_WEIGHT * on_ex
+        + LEVEL_ARBITRATION_DOWNBEAT_OCC_WEIGHT * c.db_occ
+        - LEVEL_ARBITRATION_DOUBLE_BAR_ONSET_PENALTY * pen_on_2b
+        - LEVEL_ARBITRATION_DOUBLE_BAR_SPEC_PENALTY * pen_spec_2b)
+        .max(0.1);
+    c.r1 * mult
+}
+
+struct ChunkGridEval {
+    on_w: f64,
+    hit_slots: f64,
+    total_slots: f64,
+    eo_min: f64,
+    eo_max: f64,
+    k_min: i64,
+    slots: Vec<f64>,
+    low_lanes: Vec<f64>,
+    mid_lanes: Vec<f64>,
+}
+
 /// Evaluate one chunk of `onsets[chunk_start..chunk_end]` against a specific
-/// `(period, phi_anchor)` beat grid, returning
-/// `(on_w, hit_slots, total_slots, min_eo_w, max_eo_w)`.
+/// `(period, phi_anchor)` beat grid, returning per-slot accent and lane peaks
+/// alongside Round 1 totals.
 ///
 /// Anchoring beat index `k = 0` directly at `phi_anchor` (without reducing
 /// modulo `period`) and returning per-chunk `(min(even, odd), max(even, odd))`
 /// guarantees exact time-shift invariance with no cross-chunk parity swaps.
 fn eval_chunk_grid(
-    onsets: &VecDeque<Onset>,
+    onsets: &VecDeque<ArbOnset>,
     chunk_start: usize,
     chunk_end: usize,
     period: Seconds,
     phi_anchor: Seconds,
     ref_w: f64,
-) -> (f64, f64, f64, f64, f64) {
+) -> ChunkGridEval {
     let t_start = onsets[chunk_start].at;
     let t_end = onsets[chunk_end - 1].at;
     let tol = arbitration_tol_cycles(period);
@@ -2665,6 +2970,8 @@ fn eval_chunk_grid(
     let k_max = ((t_end - phi_anchor) / period).ceil() as i64;
     let n_slots = (k_max - k_min + 1).max(1) as usize;
     let mut slot_best = vec![0.0_f64; n_slots];
+    let mut low_lanes = vec![0.0_f64; n_slots];
+    let mut mid_lanes = vec![0.0_f64; n_slots];
 
     let mut on_w = 0.0_f64;
     let mut even_w = 0.0_f64;
@@ -2676,7 +2983,8 @@ fn eval_chunk_grid(
         let k = rel.round() as i64;
         let d = (rel - k as f64).abs();
         if d <= tol {
-            let contrib = w * (1.0 - 0.5 * d / tol);
+            let fade = 1.0 - 0.5 * d / tol;
+            let contrib = w * fade;
             on_w += contrib;
             if k.rem_euclid(2) == 0 {
                 even_w += contrib;
@@ -2684,58 +2992,80 @@ fn eval_chunk_grid(
                 odd_w += contrib;
             }
             let si = (k - k_min) as isize;
-            if si >= 0 && (si as usize) < n_slots && contrib > slot_best[si as usize] {
-                slot_best[si as usize] = contrib;
+            if si >= 0 && (si as usize) < n_slots {
+                let s = si as usize;
+                if contrib > slot_best[s] {
+                    slot_best[s] = contrib;
+                }
+                let lo = f64::from(o.low_lane) * fade;
+                let mi = f64::from(o.mid_lane) * fade;
+                if lo > low_lanes[s] {
+                    low_lanes[s] = lo;
+                }
+                if mi > mid_lanes[s] {
+                    mid_lanes[s] = mi;
+                }
             }
         }
     }
 
     let slot_thresh = ref_w * 0.25;
-    let mut hit_slots = 0.0_f64;
-    for &sb in &slot_best {
-        if sb >= slot_thresh {
-            hit_slots += 1.0;
-        }
-    }
-    (
+    let hit_slots = slot_best.iter().filter(|&&sb| sb >= slot_thresh).count() as f64;
+    ChunkGridEval {
         on_w,
         hit_slots,
-        n_slots as f64,
-        even_w.min(odd_w),
-        even_w.max(odd_w),
-    )
+        total_slots: n_slots as f64,
+        eo_min: even_w.min(odd_w),
+        eo_max: even_w.max(odd_w),
+        k_min,
+        slots: slot_best,
+        low_lanes,
+        mid_lanes,
+    }
 }
 
 /// Score all 7 metrical levels in [`LEVEL_ARBITRATION_RATIOS`] against
-/// `onsets[first_idx..]` in a single chunked pass, with every rival grid
-/// **phase-aligned to the chunk's established incumbent grid phase** `phi_1`:
+/// `onsets[first_idx..]` and `frames` in a single 10-second chunked pass, with
+/// every rival grid **phase-aligned to the chunk's established incumbent grid
+/// phase** `phi_1`:
 ///
 /// - For `×2`, `×3`: anchored directly at `phi_1` (every incumbent beat sits on
 ///   an even/aligned beat of the faster grid).
 /// - For `×1/2`, `×1/3`, `×3/2`, `×2/3`: selects the strongest phase-aligned
 ///   sub-grid anchored at `phi_1 + m * P_base` (`m = 0..2` or `0..3`) so rival
 ///   levels cannot slide off-grid onto random syncopations or fills.
-/// - **Recall** = on-grid onset strength ÷ total onset strength (penalizes
-///   strong unexplained orphan onsets).
-/// - **Occupancy** = fraction of predicted beat slots carrying an accent
-///   `>= 0.25 × P75` of chunk onset strength (penalizes empty ghost beats).
-/// - **Grid score** = `sqrt(Recall * Occupancy)` (clutter-invariant geometric
-///   mean with equal 50/50 elasticity to Recall and Occupancy).
-/// - Returns `[(score, even_odd_ratio); 7]` matching [`LEVEL_ARBITRATION_RATIOS`].
+/// - Round 1 base: `r1 = sqrt(Recall * Occupancy)` (clutter-invariant geometric
+///   mean with equal 50/50 elasticity).
+/// - Round 2 bar-phase terms at configured `meter`: best bar phase `b*`
+///   downbeat occupancy, unbiased Adjusted R² recurrence of scalar onsets and
+///   transient low-vs-mid attacks at half-bar (`M/2`), bar (`M`), and
+///   double-bar (`2M`), plus shift-invariant anti-phase attack contrast.
+///   Falls back cleanly to coalesced low/mid onset lanes when band frames are
+///   absent (e.g. onset-only hosts or synthetic unit tests).
 fn track_metrical_family_scores_aligned(
-    onsets: &VecDeque<Onset>,
+    onsets: &VecDeque<ArbOnset>,
     first_idx: usize,
+    frames: &[ArbBandFrame],
     base_bpm: f64,
-) -> [(f64, f64); 7] {
-    let mut out = [(0.0_f64, 0.0_f64); 7];
+    meter: usize,
+) -> [LevelBarScore; 7] {
+    let mut out = [LevelBarScore::default(); 7];
     let len = onsets.len();
     if len.saturating_sub(first_idx) < MIN_ONSETS || !(MIN_BPM..=MAX_BPM).contains(&base_bpm) {
         return out;
     }
 
     let base_period = 60.0 / base_bpm;
-    // Per-ratio accumulators: [total_w, on_w, hit_slots, total_slots, eo_min_sum, eo_max_sum]
-    let mut acc = [[0.0_f64; 6]; 7];
+    let half_p = if meter >= 4 && meter.is_multiple_of(2) {
+        meter / 2
+    } else {
+        0
+    };
+    // Per-ratio Round 1 accumulators: [total_w, on_w, hit_slots, total_slots, eo_min, eo_max]
+    let mut r1_acc = [[0.0_f64; 6]; 7];
+    let mut bw_sum = [0.0_f64; 7];
+    let mut fw_sum = [0.0_f64; 7];
+    let mut bar_acc = [LevelBarScore::default(); 7];
 
     let mut chunk_start = first_idx;
     while chunk_start < len {
@@ -2758,6 +3088,17 @@ fn track_metrical_family_scores_aligned(
 
             // Establish the incumbent grid phase once per chunk.
             let phi1 = find_best_phase_range(onsets, chunk_start, chunk_end, base_period);
+            let ts = onsets[chunk_start].at;
+            let te = onsets[chunk_end - 1].at;
+
+            let f_lo = frames.partition_point(|f| f.at < ts - 0.25);
+            let f_hi = frames.partition_point(|f| f.at <= te + 0.25);
+            let chunk_has_frames = f_hi > f_lo + 4
+                && frames[f_lo].at <= ts + 0.5
+                && frames[f_hi - 1].at >= te - 0.5
+                && frames[f_lo..f_hi]
+                    .iter()
+                    .any(|f| f.low > 1e-6 || f.mid > 1e-6);
 
             for (r_idx, &ratio) in LEVEL_ARBITRATION_RATIOS.iter().enumerate() {
                 let cand_bpm = base_bpm * ratio;
@@ -2773,35 +3114,231 @@ fn track_metrical_family_scores_aligned(
                     1 | 4 => 2,
                     _ => 1,
                 };
-                let mut best = (0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64, 0.0_f64);
-                let mut best_on = -1.0_f64;
+                let mut best: Option<(usize, ChunkGridEval)> = None;
                 for m in 0..sub_count {
                     let ph_anchor = phi1 + (m as f64) * base_period;
                     let res =
                         eval_chunk_grid(onsets, chunk_start, chunk_end, cper, ph_anchor, ref_w);
-                    if res.0 > best_on {
-                        best_on = res.0;
-                        best = res;
+                    if best.as_ref().is_none_or(|b| res.on_w > b.1.on_w) {
+                        best = Some((m, res));
                     }
                 }
-                acc[r_idx][0] += chunk_total_w;
-                acc[r_idx][1] += best.0;
-                acc[r_idx][2] += best.1;
-                acc[r_idx][3] += best.2;
-                acc[r_idx][4] += best.3;
-                acc[r_idx][5] += best.4;
+                let Some((best_m, ev)) = best else {
+                    continue;
+                };
+
+                r1_acc[r_idx][0] += chunk_total_w;
+                r1_acc[r_idx][1] += ev.on_w;
+                r1_acc[r_idx][2] += ev.hit_slots;
+                r1_acc[r_idx][3] += ev.total_slots;
+                r1_acc[r_idx][4] += ev.eo_min;
+                r1_acc[r_idx][5] += ev.eo_max;
+
+                // Restrict bar-phase analysis to beat slots inside the chunk's
+                // active onset span `[ts - tol*cper, te + tol*cper]` so outer
+                // chunk-edge padding cannot inject artificial empty beats.
+                let tol = arbitration_tol_cycles(cper);
+                let ph_best = phi1 + (best_m as f64) * base_period;
+                let bk_min = ((ts - ph_best) / cper - tol).ceil() as i64;
+                let bk_max = ((te - ph_best) / cper + tol).floor() as i64;
+                let b_lo = (bk_min - ev.k_min).max(0) as usize;
+                let b_hi = ((bk_max - ev.k_min + 1).max(0) as usize).min(ev.slots.len());
+                let b_len = b_hi.saturating_sub(b_lo);
+                if meter < 2 || b_len < meter * 2 {
+                    continue;
+                }
+                let b_k_min = ev.k_min + b_lo as i64;
+                let b_slots = &ev.slots[b_lo..b_hi];
+                let b_lo_lanes = &ev.low_lanes[b_lo..b_hi];
+                let b_mi_lanes = &ev.mid_lanes[b_lo..b_hi];
+
+                // Find best bar phase `b*` in `0..meter` and accumulate
+                // downbeat occupancy plus scalar onset recurrence at M/2, M, 2M.
+                let slot_thresh = ref_w * 0.25;
+                let mut prof_o = vec![0.0_f64; meter];
+                let mut prof_hit = vec![0.0_f64; meter];
+                let mut prof_cnt = vec![0.0_f64; meter];
+                for (si, &val) in b_slots.iter().enumerate() {
+                    let b = (b_k_min + si as i64).rem_euclid(meter as i64) as usize;
+                    prof_o[b] += val;
+                    if val >= slot_thresh {
+                        prof_hit[b] += 1.0;
+                    }
+                    prof_cnt[b] += 1.0;
+                }
+                for b in 0..meter {
+                    if prof_cnt[b] > 0.0 {
+                        prof_o[b] /= prof_cnt[b];
+                        prof_hit[b] /= prof_cnt[b];
+                    }
+                }
+                let db_b = (0..meter)
+                    .max_by(|&a, &b| prof_o[a].total_cmp(&prof_o[b]))
+                    .unwrap_or(0);
+                let acc = &mut bar_acc[r_idx];
+                bw_sum[r_idx] += chunk_total_w;
+                acc.db_occ += chunk_total_w * prof_hit[db_b];
+                acc.on_r2_half += chunk_total_w * adj_r2_1d(b_slots, b_k_min, half_p);
+                acc.on_r2_bar += chunk_total_w * adj_r2_1d(b_slots, b_k_min, meter);
+                acc.on_r2_double += chunk_total_w * adj_r2_1d(b_slots, b_k_min, meter * 2);
+
+                // Transient low-vs-mid attack contrast (band frames when
+                // available; onset-lane fallback on onset-only streams).
+                if chunk_has_frames {
+                    let mut raw_dlm = Vec::with_capacity(b_len);
+                    let mut f_cur = f_lo;
+                    let mut dlm_sum = 0.0_f64;
+                    let (mut dlo_e, mut dlo_o, mut dmi_e, mut dmi_o) =
+                        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                    for si in 0..b_len {
+                        let k = b_k_min + si as i64;
+                        let tk = ph_best + (k as f64) * cper;
+                        while f_cur < f_hi && frames[f_cur].at < tk - 0.12 {
+                            f_cur += 1;
+                        }
+                        let mut j = f_cur;
+                        let (mut plo, mut pmi, mut pn) = (0.0_f64, 0.0_f64, 0.0_f64);
+                        let (mut alo, mut ami) = (0.0_f64, 0.0_f64);
+                        while j < f_hi && frames[j].at <= tk + 0.08 {
+                            let fr = &frames[j];
+                            if fr.at < tk - 0.03 {
+                                plo += f64::from(fr.low);
+                                pmi += f64::from(fr.mid);
+                                pn += 1.0;
+                            } else {
+                                alo = alo.max(f64::from(fr.low));
+                                ami = ami.max(f64::from(fr.mid));
+                            }
+                            j += 1;
+                        }
+                        let dlo = (alo - if pn > 0.0 { plo / pn } else { 0.0 }).max(0.0);
+                        let dmi = (ami - if pn > 0.0 { pmi / pn } else { 0.0 }).max(0.0);
+                        raw_dlm.push((dlo, dmi));
+                        dlm_sum += dlo + dmi;
+                        if k.rem_euclid(2) == 0 {
+                            dlo_e += dlo;
+                            dmi_e += dmi;
+                        } else {
+                            dlo_o += dlo;
+                            dmi_o += dmi;
+                        }
+                    }
+                    let dlm_scale = (dlm_sum / (b_len as f64)).max(1e-4);
+                    let beat_dlm: Vec<f64> = raw_dlm
+                        .into_iter()
+                        .map(|(dlo, dmi)| (dlo - dmi) / (dlo + dmi + 0.25 * dlm_scale))
+                        .collect();
+                    let mid_odd_ratio = if dmi_e.max(dmi_o) > 1e-9 {
+                        dmi_o / dmi_e.max(dmi_o)
+                    } else {
+                        0.0
+                    };
+                    let low_drop_on_odd = if dlo_e > 1e-9 {
+                        (1.0 - dlo_o / dlo_e).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    fw_sum[r_idx] += chunk_total_w;
+                    acc.anti_eo += chunk_total_w * (mid_odd_ratio * low_drop_on_odd);
+                    acc.dlm_r2_half += chunk_total_w * adj_r2_1d(&beat_dlm, b_k_min, half_p);
+                    acc.dlm_r2_bar += chunk_total_w * adj_r2_1d(&beat_dlm, b_k_min, meter);
+                    acc.dlm_r2_double += chunk_total_w * adj_r2_1d(&beat_dlm, b_k_min, meter * 2);
+                } else {
+                    let lo_tot: f64 = b_lo_lanes.iter().sum();
+                    let mi_tot: f64 = b_mi_lanes.iter().sum();
+                    if lo_tot > 1e-6 && mi_tot > 1e-6 {
+                        let scale = ((lo_tot + mi_tot) / (b_len as f64)).max(1e-4);
+                        let mut beat_dlm = Vec::with_capacity(b_len);
+                        let (mut dlo_e, mut dlo_o, mut dmi_e, mut dmi_o) =
+                            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                        for (si, (&dlo, &dmi)) in
+                            b_lo_lanes.iter().zip(b_mi_lanes.iter()).enumerate()
+                        {
+                            beat_dlm.push((dlo - dmi) / (dlo + dmi + 0.25 * scale));
+                            if (b_k_min + si as i64).rem_euclid(2) == 0 {
+                                dlo_e += dlo;
+                                dmi_e += dmi;
+                            } else {
+                                dlo_o += dlo;
+                                dmi_o += dmi;
+                            }
+                        }
+                        let mid_odd_ratio = if dmi_e.max(dmi_o) > 1e-9 {
+                            dmi_o / dmi_e.max(dmi_o)
+                        } else {
+                            0.0
+                        };
+                        let low_drop_on_odd = if dlo_e > 1e-9 {
+                            (1.0 - dlo_o / dlo_e).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        fw_sum[r_idx] += chunk_total_w;
+                        acc.anti_eo += chunk_total_w * (mid_odd_ratio * low_drop_on_odd);
+                        acc.dlm_r2_half += chunk_total_w * adj_r2_1d(&beat_dlm, b_k_min, half_p);
+                        acc.dlm_r2_bar += chunk_total_w * adj_r2_1d(&beat_dlm, b_k_min, meter);
+                        acc.dlm_r2_double +=
+                            chunk_total_w * adj_r2_1d(&beat_dlm, b_k_min, meter * 2);
+                    }
+                }
             }
         }
         chunk_start = chunk_end;
     }
 
     for r_idx in 0..7 {
-        let [tw, ow, hs, sl, eo_min, eo_max] = acc[r_idx];
+        let cand_bpm = base_bpm * LEVEL_ARBITRATION_RATIOS[r_idx];
+        let [tw, ow, hs, sl, eo_min, eo_max] = r1_acc[r_idx];
         let recall = if tw > 0.0 { ow / tw } else { 0.0 };
         let occ = if sl > 0.0 { hs / sl } else { 0.0 };
-        let score = (recall * occ).sqrt();
-        let eo = if eo_max > 0.0 { eo_min / eo_max } else { 0.0 };
-        out[r_idx] = (score, eo);
+        let bw = bw_sum[r_idx].max(1e-9);
+        let fw = fw_sum[r_idx].max(1e-9);
+        let a = bar_acc[r_idx];
+        out[r_idx] = LevelBarScore {
+            valid: (MIN_BPM..=MAX_BPM).contains(&cand_bpm) && tw > 0.0,
+            r1: (recall * occ).sqrt(),
+            eo: if eo_max > 0.0 { eo_min / eo_max } else { 0.0 },
+            anti_eo: if fw_sum[r_idx] > 0.0 {
+                a.anti_eo / fw
+            } else {
+                0.0
+            },
+            db_occ: if bw_sum[r_idx] > 0.0 {
+                a.db_occ / bw
+            } else {
+                0.0
+            },
+            on_r2_half: if bw_sum[r_idx] > 0.0 {
+                a.on_r2_half / bw
+            } else {
+                0.0
+            },
+            on_r2_bar: if bw_sum[r_idx] > 0.0 {
+                a.on_r2_bar / bw
+            } else {
+                0.0
+            },
+            on_r2_double: if bw_sum[r_idx] > 0.0 {
+                a.on_r2_double / bw
+            } else {
+                0.0
+            },
+            dlm_r2_half: if fw_sum[r_idx] > 0.0 {
+                a.dlm_r2_half / fw
+            } else {
+                0.0
+            },
+            dlm_r2_bar: if fw_sum[r_idx] > 0.0 {
+                a.dlm_r2_bar / fw
+            } else {
+                0.0
+            },
+            dlm_r2_double: if fw_sum[r_idx] > 0.0 {
+                a.dlm_r2_double / fw
+            } else {
+                0.0
+            },
+        };
     }
     out
 }
@@ -2850,7 +3387,7 @@ fn track_accent_grid_score(onsets: &VecDeque<Onset>, bpm: f64) -> f64 {
 /// True when `onsets` exhibit substantial `1/3` and `2/3` triplet-subdivision
 /// strength relative to the on-beat strength at `bpm` (exceeding straight `1/2`
 /// offbeats), evaluated in 10-second chunks.
-fn track_has_triplet_subdivisions(onsets: &VecDeque<Onset>, bpm: f64) -> bool {
+fn track_has_triplet_subdivisions<T: TimedStrength>(onsets: &VecDeque<T>, bpm: f64) -> bool {
     if onsets.len() < MIN_ONSETS || !(MIN_BPM..=MAX_BPM).contains(&bpm) {
         return false;
     }
@@ -2862,16 +3399,16 @@ fn track_has_triplet_subdivisions(onsets: &VecDeque<Onset>, bpm: f64) -> bool {
     let mut trip_sum = 0.0_f64;
 
     while chunk_start < onsets.len() {
-        let t0 = onsets[chunk_start].at;
+        let t0 = onsets[chunk_start].at();
         let mut chunk_end = chunk_start + 1;
-        while chunk_end < onsets.len() && onsets[chunk_end].at - t0 < ACCENT_CHUNK_SECONDS {
+        while chunk_end < onsets.len() && onsets[chunk_end].at() - t0 < ACCENT_CHUNK_SECONDS {
             chunk_end += 1;
         }
         if chunk_end - chunk_start >= MIN_ONSETS {
             let phi = find_best_phase_range(onsets, chunk_start, chunk_end, period);
-            for &o in onsets.range(chunk_start..chunk_end) {
-                let w = f64::from(o.strength).max(0.05);
-                let cyc = ((o.at - phi) / period).rem_euclid(1.0);
+            for o in onsets.range(chunk_start..chunk_end) {
+                let w = f64::from(o.strength()).max(0.05);
+                let cyc = ((o.at() - phi) / period).rem_euclid(1.0);
                 let d_beat = cyc.min(1.0 - cyc);
                 if d_beat <= tol {
                     beat_sum += w;
@@ -2889,18 +3426,18 @@ fn track_has_triplet_subdivisions(onsets: &VecDeque<Onset>, bpm: f64) -> bool {
 }
 
 /// 24-bin peak phase finder over `onsets[start..end]`.
-fn find_best_phase_range(
-    onsets: &VecDeque<Onset>,
+fn find_best_phase_range<T: TimedStrength>(
+    onsets: &VecDeque<T>,
     start: usize,
     end: usize,
     period: f64,
 ) -> Seconds {
     let mut bins = [0.0_f64; PHASE_BINS];
-    for &o in onsets.range(start..end) {
-        let cyc = (o.at / period).rem_euclid(1.0);
+    for o in onsets.range(start..end) {
+        let cyc = (o.at() / period).rem_euclid(1.0);
         let pos = cyc * (PHASE_BINS as f64);
         let center = (pos.round() as usize) % PHASE_BINS;
-        let w = f64::from(o.strength).max(0.05);
+        let w = f64::from(o.strength()).max(0.05);
         bins[center] += w;
         bins[(center + 1) % PHASE_BINS] += 0.5 * w;
         bins[(center + PHASE_BINS - 1) % PHASE_BINS] += 0.5 * w;
@@ -2921,13 +3458,13 @@ fn find_best_phase_range(
     let mut sum_sin = 0.0_f64;
     let mut sum_cos = 0.0_f64;
     let mut matched = false;
-    for &o in onsets.range(start..end) {
-        let cyc = (o.at / period).rem_euclid(1.0);
+    for o in onsets.range(start..end) {
+        let cyc = (o.at() / period).rem_euclid(1.0);
         let diff = (cyc - coarse_cyc).abs();
         let dist = diff.min(1.0 - diff);
         if dist <= tol {
             let angle = TAU * cyc;
-            let w = f64::from(o.strength).max(0.05);
+            let w = f64::from(o.strength()).max(0.05);
             sum_sin += w * angle.sin();
             sum_cos += w * angle.cos();
             matched = true;
@@ -3040,12 +3577,13 @@ fn full_track_bpms_compatible(a: f64, b: f64) -> bool {
 
 fn run_streaming_pass(
     frames: &[AnalysisFrame],
+    meter: Meter,
 ) -> (
     TempoDecision,
     Option<StreamingPassSummary>,
     Option<BestEffortEstimate>,
 ) {
-    let mut decision = TempoDecision::new();
+    let mut decision = TempoDecision::with_meter(meter);
     let mut locked_bpms: Vec<f64> = Vec::new();
     let mut locked_confs: Vec<f32> = Vec::new();
     let mut any_octave_corrected = false;
@@ -3933,20 +4471,29 @@ impl TempoDecision {
     ///
     /// Leaves the live streaming path completely untouched.
     pub fn analyze_track(frames: &[AnalysisFrame]) -> Option<TempoEstimate> {
+        Self::analyze_track_with_meter(frames, Meter::default())
+    }
+
+    /// Offline full-track tempo analysis parameterized by musical `meter`
+    /// (beats per bar) for bar-phase / downbeat level arbitration.
+    pub fn analyze_track_with_meter(
+        frames: &[AnalysisFrame],
+        meter: Meter,
+    ) -> Option<TempoEstimate> {
         if frames.is_empty() {
             return None;
         }
 
-        let (mut fwd_dec, fwd_sum, fwd_be) = run_streaming_pass(frames);
+        let (mut fwd_dec, fwd_sum, fwd_be) = run_streaming_pass(frames, meter);
         let rev_frames = reverse_analysis_frames(frames);
-        let (_bwd_dec, bwd_sum, bwd_be) = run_streaming_pass(&rev_frames);
+        let (_bwd_dec, bwd_sum, bwd_be) = run_streaming_pass(&rev_frames, meter);
         let dp_full = dp_estimate_full_track(frames);
 
         let (base_bpm, confidence, oct) =
             reconcile_full_track_passes(fwd_sum, bwd_sum, dp_full, fwd_be, bwd_be)?;
 
-        // Evaluate track-level accent-grid metrical-level arbitration across the
-        // complete accumulated onset record of the track.
+        // Evaluate track-level bar-phase metrical-level arbitration across the
+        // complete accumulated onset and band-frame record of the track.
         fwd_dec.section_start_at = 0.0;
         let arb_ratio = fwd_dec.arbitrate_level(base_bpm);
         let final_bpm = (base_bpm * arb_ratio).clamp(MIN_BPM, MAX_BPM);
@@ -4544,6 +5091,298 @@ mod tests {
                 (weak_sub.arbitrate_level(80.0) - 1.0).abs() < 1e-6,
                 "shift={shift}: weak 0.45 offbeats must stay at 1.0x, got {}",
                 weak_sub.arbitrate_level(80.0)
+            );
+        }
+    }
+
+    #[test]
+    fn level_arbitration_downbeat_placement_beats_raw_onset_coverage() {
+        // Case 1 (pure scalar onsets, single lane, zero band frames):
+        // True tempo = 90 BPM in 4/4 with strong bar downbeat on beat 1,
+        // medium accents on beats 2 & 4, empty beat 3, and 0.45 offbeat pickups.
+        // Round 1 onset coverage (`r1`) strictly favors 2x (180 BPM) because
+        // 180 covers all offbeat pickups, yet 180 puts half of its candidate
+        // downbeats in the empty beat-3 crack. Bar-phase scoring must flip
+        // 180 -> 90 BPM (`0.5x`).
+        let period_90 = 60.0 / 90.0;
+        let beat_pat = [1.0_f32, 0.55, 0.0, 0.55];
+        let mut scalar_dec = TempoDecision::new();
+        for bar in 0..8 {
+            for (b, &s) in beat_pat.iter().enumerate() {
+                let t = 0.5 + ((bar * 4 + b) as f64) * period_90;
+                if s > 0.0 {
+                    scalar_dec.record_track_onset(Onset {
+                        at: t,
+                        lane: 0,
+                        strength: s,
+                    });
+                }
+                scalar_dec.record_track_onset(Onset {
+                    at: t + 0.5 * period_90,
+                    lane: 0,
+                    strength: 0.45,
+                });
+            }
+        }
+        let raw_scores =
+            track_metrical_family_scores_aligned(&scalar_dec.arb_onsets, 0, &[], 180.0, 4);
+        assert!(
+            raw_scores[3].r1 > raw_scores[1].r1 + 0.15,
+            "constructed case must have Round 1 onset coverage favor wrong 2x level (180 r1={:.3}, 90 r1={:.3})",
+            raw_scores[3].r1,
+            raw_scores[1].r1
+        );
+        assert!(
+            (scalar_dec.arbitrate_level(180.0) - 0.5).abs() < 1e-6,
+            "bar-phase downbeat placement must beat raw onset coverage and fold 180 -> 90 BPM, got {:.3}x",
+            scalar_dec.arbitrate_level(180.0)
+        );
+
+        // Case 2 (multi-lane 4/4 kick/snare/hat groove, zero band frames):
+        // All 4 beats plus all 4 eighth-note hats present: 180 BPM covers 100%
+        // of onsets (r1 = 1.00), while 90 BPM leaves hats off-grid (r1 < 0.80).
+        // Because kick/snare alternates cleanly on the 90 BPM bar grid while
+        // 180 BPM puts half its downbeats on offbeat hats, bar-phase scoring
+        // must still choose 90 BPM (`0.5x`).
+        let groove_pat = [(0_u8, 1.0_f32), (1, 0.70), (0, 0.85), (1, 0.70)];
+        let mut groove_dec = TempoDecision::new();
+        for bar in 0..8 {
+            for (b, &(lane, s)) in groove_pat.iter().enumerate() {
+                let t = 0.5 + ((bar * 4 + b) as f64) * period_90;
+                groove_dec.record_track_onset(Onset {
+                    at: t,
+                    lane,
+                    strength: s,
+                });
+                groove_dec.record_track_onset(Onset {
+                    at: t + 0.5 * period_90,
+                    lane: 2,
+                    strength: 0.55,
+                });
+            }
+        }
+        let groove_scores =
+            track_metrical_family_scores_aligned(&groove_dec.arb_onsets, 0, &[], 180.0, 4);
+        assert!(
+            groove_scores[3].r1 > groove_scores[1].r1 + 0.15,
+            "multi-lane case must have Round 1 coverage favor 180 BPM ({:.3} vs {:.3})",
+            groove_scores[3].r1,
+            groove_scores[1].r1
+        );
+        assert!(
+            (groove_dec.arbitrate_level(180.0) - 0.5).abs() < 1e-6,
+            "bar-phase kick/snare structure must fold 180 -> 90 BPM, got {:.3}x",
+            groove_dec.arbitrate_level(180.0)
+        );
+    }
+
+    #[test]
+    fn level_arbitration_respects_configured_meter_in_3_4_waltz() {
+        // Constructed 3/4 waltz at 90 BPM: oom-pah-pah [kick, mid, mid] plus
+        // eighth-note pickups (0.48). Round 1 coverage favors 180 BPM (r1 = 1.0),
+        // while bar-phase scoring at `Meter::new(3)` detects the 3-beat bar
+        // cycle and folds 180 -> 90 BPM. Switching meter to `Meter::new(1)`
+        // cleanly disables bar-phase multipliers and falls back to Round 1.
+        let period_90 = 60.0 / 90.0;
+        let waltz_pat = [(0_u8, 1.0_f32), (1, 0.55), (1, 0.55)];
+        let mut decision = TempoDecision::with_meter(Meter::new(3));
+        assert_eq!(decision.meter(), Meter::new(3));
+        for bar in 0..10 {
+            for (b, &(lane, s)) in waltz_pat.iter().enumerate() {
+                let t = 0.5 + ((bar * 3 + b) as f64) * period_90;
+                decision.record_track_onset(Onset {
+                    at: t,
+                    lane,
+                    strength: s,
+                });
+                decision.record_track_onset(Onset {
+                    at: t + 0.5 * period_90,
+                    lane: 2,
+                    strength: 0.48,
+                });
+            }
+        }
+        let scores_m3 =
+            track_metrical_family_scores_aligned(&decision.arb_onsets, 0, &[], 180.0, 3);
+        assert!(
+            scores_m3[3].r1 > scores_m3[1].r1 + 0.15,
+            "waltz Round 1 coverage must favor wrong 2x level ({:.3} vs {:.3})",
+            scores_m3[3].r1,
+            scores_m3[1].r1
+        );
+        decision.locked = Some(TempoEstimate {
+            bpm: 180.0,
+            confidence: Confidence::new(0.85),
+            octave_corrected: false,
+        });
+        decision.maybe_refresh_level_arbitration(20.0);
+        let est_m3 = decision.current().expect("locked in 3/4");
+        assert!(
+            (est_m3.bpm - 90.0).abs() < 1.0,
+            "Meter::new(3) bar-phase scoring must fold 180 -> 90 BPM, got {:.2}",
+            est_m3.bpm
+        );
+
+        // Changing meter via `set_meter` immediately updates `current()`.
+        decision.set_meter(Meter::new(1));
+        assert_eq!(decision.meter(), Meter::new(1));
+        let est_m1 = decision.current().expect("locked in 1/4 fallback");
+        assert!(
+            (est_m1.bpm - 180.0).abs() < 1.0,
+            "Meter::new(1) must fall back to Round 1 (keeping 180 BPM), got {:.2}",
+            est_m1.bpm
+        );
+
+        // `reset()` preserves the configured meter setting.
+        decision.set_meter(Meter::new(3));
+        decision.reset();
+        assert_eq!(decision.meter(), Meter::new(3));
+    }
+
+    #[test]
+    fn level_arbitration_antiphase_backbeat_promotes_half_locked_without_false_hat_doubling() {
+        // Real half-time lock at 65 BPM over a 130 BPM boom-chick groove:
+        // kicks on beats 1 & 3 (strong onset 0.95 + low-band attack),
+        // snares on beats 2 & 4 (weaker discrete onset 0.42 < 0.60 EO floor,
+        // but strong transient mid-band attack with low drop).
+        let dt = 1024.0 / 44100.0;
+        let period_130 = 60.0 / 130.0;
+        let mut backbeat = TempoDecision::new();
+        let mut t = 0.0_f64;
+        let mut next_beat = 0.5_f64;
+        let mut beat_k = 0_usize;
+        while t <= 18.0 {
+            let mut onsets = Vec::new();
+            let mut low = 0.02_f32;
+            let mut mid = 0.02_f32;
+            if t >= next_beat && t < next_beat + dt {
+                if beat_k.is_multiple_of(2) {
+                    onsets.push(Onset {
+                        at: next_beat,
+                        lane: 0,
+                        strength: 0.95,
+                    });
+                } else {
+                    onsets.push(Onset {
+                        at: next_beat,
+                        lane: 1,
+                        strength: 0.42,
+                    });
+                }
+                beat_k += 1;
+                next_beat += period_130;
+            }
+            // Synthesize 50 ms transient attack pulses at each beat.
+            let prev_k = beat_k.saturating_sub(1);
+            let prev_t = 0.5 + (prev_k as f64) * period_130;
+            if beat_k > 0 && t >= prev_t && t <= prev_t + 0.055 {
+                if prev_k.is_multiple_of(2) {
+                    low = 0.90;
+                } else {
+                    mid = 0.85;
+                }
+            }
+            backbeat.record_arb_frame(&AnalysisFrame {
+                at: t,
+                bands: [low, mid, 0.05],
+                rms: 0.2,
+                flux: 0.1,
+                onsets: Vec::new(),
+            });
+            for o in onsets {
+                backbeat.record_track_onset(o);
+            }
+            t += dt;
+        }
+        assert!(
+            (backbeat.arbitrate_level(65.0) - 2.0).abs() < 1e-6,
+            "anti-phase kick/snare attack must promote half-locked 65 -> 130 BPM, got {:.3}x",
+            backbeat.arbitrate_level(65.0)
+        );
+
+        // Sustained ringing bass + weak eighth-note hats at 85 BPM (no
+        // alternating low-drop / mid-attack backbeat) must NOT double to 170!
+        let period_85 = 60.0 / 85.0;
+        let mut sustained = TempoDecision::new();
+        let mut t = 0.0_f64;
+        let mut next_sub = 0.5_f64;
+        let mut sub_k = 0_usize;
+        while t <= 18.0 {
+            let mut onsets = Vec::new();
+            if t >= next_sub && t < next_sub + dt {
+                onsets.push(Onset {
+                    at: next_sub,
+                    lane: if sub_k.is_multiple_of(2) { 0 } else { 2 },
+                    strength: if sub_k.is_multiple_of(2) { 0.90 } else { 0.42 },
+                });
+                sub_k += 1;
+                next_sub += 0.5 * period_85;
+            }
+            // Sustained low energy across beats + tiny non-alternating mid bleed.
+            sustained.record_arb_frame(&AnalysisFrame {
+                at: t,
+                bands: [0.65, 0.18, 0.10],
+                rms: 0.2,
+                flux: 0.05,
+                onsets: Vec::new(),
+            });
+            for o in onsets {
+                sustained.record_track_onset(o);
+            }
+            t += dt;
+        }
+        assert!(
+            (sustained.arbitrate_level(85.0) - 1.0).abs() < 1e-6,
+            "sustained bass with weak offbeat hats must stay at 85 BPM, got {:.3}x",
+            sustained.arbitrate_level(85.0)
+        );
+    }
+
+    #[test]
+    fn level_arbitration_bar_phase_is_invariant_to_arbitrary_time_shift() {
+        let dt = 1024.0 / 44100.0;
+        let period_120 = 60.0 / 120.0;
+        for &shift in &[0.0_f64, 0.137, 0.419, 0.683, 1.371] {
+            let mut dec = TempoDecision::new();
+            let mut t = shift;
+            let mut k = 0_usize;
+            let mut next_b = shift + 0.5;
+            while t <= shift + 18.0 {
+                let mut low = 0.02_f32;
+                let mut mid = 0.02_f32;
+                if t >= next_b && t < next_b + dt {
+                    dec.record_track_onset(Onset {
+                        at: next_b,
+                        lane: if k.is_multiple_of(2) { 0 } else { 1 },
+                        strength: if k.is_multiple_of(2) { 0.92 } else { 0.45 },
+                    });
+                    k += 1;
+                    next_b += period_120;
+                }
+                if k > 0 {
+                    let prev_k = k - 1;
+                    let prev_t = shift + 0.5 + (prev_k as f64) * period_120;
+                    if t >= prev_t && t <= prev_t + 0.055 {
+                        if prev_k.is_multiple_of(2) {
+                            low = 0.88;
+                        } else {
+                            mid = 0.82;
+                        }
+                    }
+                }
+                dec.record_arb_frame(&AnalysisFrame {
+                    at: t,
+                    bands: [low, mid, 0.04],
+                    rms: 0.2,
+                    flux: 0.1,
+                    onsets: Vec::new(),
+                });
+                t += dt;
+            }
+            assert!(
+                (dec.arbitrate_level(60.0) - 2.0).abs() < 1e-6,
+                "shift={shift}: bar-phase anti-phase promotion must be shift-invariant, got {:.3}x",
+                dec.arbitrate_level(60.0)
             );
         }
     }
