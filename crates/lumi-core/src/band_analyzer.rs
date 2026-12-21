@@ -1,9 +1,9 @@
 //! Time-domain 3-band energy, log-magnitude spectral flux, drone envelope-pulse,
-//! and complex-domain resonant-tail onset analyzer.
+//! complex-domain resonant-tail, and per-band phase-deviation onset analyzer.
 //!
 //! Splits mono-downmixed PCM blocks into low (kick-like, <160 Hz), mid
 //! (snare/body, 160–2500 Hz), and high (hat/formant/tine, >2500 Hz) bands using
-//! one-pole lowpass/highpass filters, then combines four complementary onset
+//! one-pole lowpass/highpass filters, then combines five complementary onset
 //! paths into the three transient lanes (0 = low, 1 = mid, 2 = high):
 //!
 //! 1. **Band-energy rise** — classic transient onset over a fast adaptive average.
@@ -17,8 +17,13 @@
 //!    Benetos & Stylianou 2010) — recovers soft re-strikes (e.g. -12 dB gong
 //!    strikes) buried inside loud, multi-second decaying tails where amplitude
 //!    change alone can be masked or negative.
+//! 5. **Per-band weighted phase deviation** (Benetos & Stylianou 2010 family,
+//!    no SuperFlux neighbour-bin max filtering) — detects soft-attack notes
+//!    (bowed strings, legato classical, soft jazz, synth pads) where phase
+//!    trajectories reset ahead of a gentle positive band-energy swell, emitting
+//!    into the same 3-lane refractory/coalescing discipline.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 use crate::analyzer::{AnalysisFrame, Analyzer, Onset};
 use crate::input::PcmBlock;
@@ -105,12 +110,58 @@ const ENERGY_SATURATED_SECONDS: Seconds = 1.50;
 /// classic tracking (ignores tiny <0.12 noise/overtone blips on quiet lanes).
 const STRONG_ENERGY_STRENGTH_MIN: f32 = 0.12;
 
-/// Complex-domain STFT parameters for soft strikes in resonant tails.
+/// Complex-domain STFT parameters for resonant-tail soft strikes (Path 4) and
+/// per-band weighted phase-deviation soft-attack detection (Path 5).
 const FFT_SIZE: usize = 2048;
 const FFT_HOP: usize = 512;
 const CD_BIN_LO: usize = 8; // ~172 Hz at 44.1 kHz
 const CD_BIN_HI: usize = 120; // ~2580 Hz at 44.1 kHz
+/// Highest STFT bin tracked for per-band phase deviation (~8.27 kHz at 44.1 kHz).
+const PD_BIN_MAX: usize = 384;
 const CD_HIST_LEN: usize = 20; // ~232 ms local median window
+
+/// Per-band weighted phase-deviation soft-attack parameters (Benetos &
+/// Stylianou 2010 family; strictly no neighbour-bin max filtering / SuperFlux).
+/// Operates on mid (160–2500 Hz, ~109 bins) and high (2500–8000 Hz, ~255 bins)
+/// bands where the 2048-pt STFT resolves independent partials; `<160 Hz` spans
+/// only 5 bins (narrower than two Hann main lobes) and is intentionally skipped
+/// so sub-bass room rumble cannot masquerade as multi-partial phase resets.
+const PD_MAG_FLOOR: f32 = 0.0015;
+const PD_DEV_MAG_FLOOR: f32 = 0.003;
+const PD_DEV_ANGLE_MIN: f32 = 0.45;
+const PD_MIN_VAL: [f32; 3] = [0.0, 0.25, 0.25];
+const PD_MED_MULT: f32 = 2.35;
+const PD_MED_ADD: f32 = 0.14;
+/// Maximum local background phase-deviation median for which phase-deviation
+/// peaks are physically trustworthy (Benetos & Stylianou 2010): coherent
+/// harmonic/bowed passages have a low steady-state phase-deviation floor
+/// (`~0.02..0.44`), whereas broadband noise and ultra-reverberant choral wash
+/// (`Agnus Dei X` ~0.50–0.78, `nobeat_noise` ~0.89, `rainstick` ~1.33) are
+/// already phase-incoherent between attacks.
+const PD_MAX_BACKGROUND_MED: f32 = 0.44;
+const PD_MIN_DEV_BINS: [usize; 3] = [0, 5, 4];
+/// Causal swell-confirmation window (seconds): a phase spike at the leading
+/// foot of a slow bowed-string attack is confirmed once band energy rises
+/// gently above its 250 ms average (`PD_OVER_AVG_MIN`, still well below the
+/// classic 2.0x energy lane), rejecting constant-RMS drones/overtone steps
+/// (`khoomei`) and flat-envelope legato melodies (`theremin`, `xaphoon`).
+const PD_CONFIRM_WINDOW_SECONDS: Seconds = 0.140;
+const PD_OVER_AVG_MIN: f32 = 1.30;
+const PD_OVER_SLOW_MIN: f32 = 1.18;
+const PD_RISE_OVER_PREV_MIN: f32 = 1.02;
+const PD_RISE_OVER_FOOT_MIN: f32 = 1.10;
+/// Minimum share of total block RMS required per band so crossover-skirt pitch
+/// leakage from monophonic legato melodies (theremin, xaphoon) cannot masquerade
+/// as a soft attack.
+const PD_BAND_DOMINANCE_MIN: [f32; 3] = [0.0, 0.35, 0.15];
+
+#[derive(Debug, Clone, Copy)]
+struct PendingPhasePeak {
+    at: Seconds,
+    excess: f32,
+    peak_val: f32,
+    foot_band: f32,
+}
 /// How long after a hard onset the resonant-tail soft-strike detector stays armed.
 const TAIL_ARM_WINDOW_SECONDS: Seconds = 2.5;
 /// Minimum elapsed time since the previous hard onset (any lane) or lane-1
@@ -187,9 +238,9 @@ pub struct BandAnalyzer {
     hann: Box<[f32; FFT_SIZE]>,
     fft_re: Box<[f32; FFT_SIZE]>,
     fft_im: Box<[f32; FFT_SIZE]>,
-    prev_mag: Box<[f32; CD_BIN_HI]>,
-    prev_phi: Box<[f32; CD_BIN_HI]>,
-    prev2_phi: Box<[f32; CD_BIN_HI]>,
+    prev_mag: Box<[f32; PD_BIN_MAX]>,
+    prev_phi: Box<[f32; PD_BIN_MAX]>,
+    prev2_phi: Box<[f32; PD_BIN_MAX]>,
     cd_frames: usize,
     cd_hist: [f32; CD_HIST_LEN],
     cd_hist_idx: usize,
@@ -197,6 +248,19 @@ pub struct BandAnalyzer {
     prev_cd: f32,
     prev2_cd: f32,
     prev_cd_time: Seconds,
+    /// Per-band weighted phase-deviation peak-picking & swell-confirmation
+    /// state (Path 5).
+    pd_hist: [[f32; CD_HIST_LEN]; 3],
+    pd_hist_idx: [usize; 3],
+    pd_hist_len: [usize; 3],
+    prev_pd: [f32; 3],
+    prev2_pd: [f32; 3],
+    prev_pd_dev_bins: [usize; 3],
+    pending_phase: [Option<PendingPhasePeak>; 3],
+    #[cfg(test)]
+    phase_lane_enabled: bool,
+    #[cfg(test)]
+    phase_onsets_emitted: usize,
 }
 
 impl BandAnalyzer {
@@ -240,9 +304,9 @@ impl BandAnalyzer {
             hann,
             fft_re: Box::new([0.0; FFT_SIZE]),
             fft_im: Box::new([0.0; FFT_SIZE]),
-            prev_mag: Box::new([0.0; CD_BIN_HI]),
-            prev_phi: Box::new([0.0; CD_BIN_HI]),
-            prev2_phi: Box::new([0.0; CD_BIN_HI]),
+            prev_mag: Box::new([0.0; PD_BIN_MAX]),
+            prev_phi: Box::new([0.0; PD_BIN_MAX]),
+            prev2_phi: Box::new([0.0; PD_BIN_MAX]),
             cd_frames: 0,
             cd_hist: [0.0; CD_HIST_LEN],
             cd_hist_idx: 0,
@@ -250,7 +314,25 @@ impl BandAnalyzer {
             prev_cd: 0.0,
             prev2_cd: 0.0,
             prev_cd_time: 0.0,
+            pd_hist: [[0.0; CD_HIST_LEN]; 3],
+            pd_hist_idx: [0; 3],
+            pd_hist_len: [0; 3],
+            prev_pd: [0.0; 3],
+            prev2_pd: [0.0; 3],
+            prev_pd_dev_bins: [0; 3],
+            pending_phase: [None; 3],
+            #[cfg(test)]
+            phase_lane_enabled: true,
+            #[cfg(test)]
+            phase_onsets_emitted: 0,
         }
+    }
+
+    #[cfg(test)]
+    fn without_phase_lane() -> Self {
+        let mut a = Self::new();
+        a.phase_lane_enabled = false;
+        a
     }
 
     /// Reset all filter state and onset history (e.g. when starting a new track).
@@ -290,6 +372,17 @@ impl BandAnalyzer {
         self.prev_cd = 0.0;
         self.prev2_cd = 0.0;
         self.prev_cd_time = 0.0;
+        self.pd_hist = [[0.0; CD_HIST_LEN]; 3];
+        self.pd_hist_idx = [0; 3];
+        self.pd_hist_len = [0; 3];
+        self.prev_pd = [0.0; 3];
+        self.prev2_pd = [0.0; 3];
+        self.prev_pd_dev_bins = [0; 3];
+        self.pending_phase = [None; 3];
+        #[cfg(test)]
+        {
+            self.phase_onsets_emitted = 0;
+        }
     }
 
     fn ensure_sample_rate(&mut self, sample_rate: u32) {
@@ -319,24 +412,60 @@ impl BandAnalyzer {
         fft_in_place(&mut *self.fft_re, &mut *self.fft_im);
 
         let inv_norm = 1.0 / (FFT_SIZE as f32 * 0.25);
+        let df = (self.sample_rate.max(1) as f32) / (FFT_SIZE as f32);
+        let b1 = ((LOW_CUTOFF_HZ / df).round() as usize).clamp(2, PD_BIN_MAX - 2);
+        let b2 = ((HIGH_CUTOFF_HZ / df).round() as usize).clamp(b1 + 1, PD_BIN_MAX - 1);
+        let b3 = ((8000.0 / df).round() as usize).clamp(b2 + 1, PD_BIN_MAX);
+        let k_start = b1.min(CD_BIN_LO);
+        let pd_ranges = [(0, 0), (b1, b2), (b2, b3)];
+
         let mut cd = 0.0_f32;
-        for k in CD_BIN_LO..CD_BIN_HI {
+        let mut pd_acc = [0.0_f32; 3];
+        let mut pd_wsum = [0.0_f32; 3];
+        let mut pd_dev_bins = [0_usize; 3];
+
+        for k in k_start..b3 {
             let re = self.fft_re[k];
             let im = self.fft_im[k];
             let mag = (re * re + im * im).sqrt() * inv_norm;
             let phi = im.atan2(re);
-            if self.cd_frames >= 2 && mag > 0.002 {
-                let pred_phi = 2.0 * self.prev_phi[k] - self.prev2_phi[k];
-                let dr = mag * phi.cos() - self.prev_mag[k] * pred_phi.cos();
-                let di = mag * phi.sin() - self.prev_mag[k] * pred_phi.sin();
-                let diff = (dr * dr + di * di).sqrt();
-                cd += (1.0 + 25.0 * diff).ln();
+            if self.cd_frames >= 2 {
+                // Path 4: existing mid-band complex-domain resonant-tail detector.
+                if (CD_BIN_LO..CD_BIN_HI).contains(&k) && mag > 0.002 {
+                    let pred_phi = 2.0 * self.prev_phi[k] - self.prev2_phi[k];
+                    let dr = mag * phi.cos() - self.prev_mag[k] * pred_phi.cos();
+                    let di = mag * phi.sin() - self.prev_mag[k] * pred_phi.sin();
+                    let diff = (dr * dr + di * di).sqrt();
+                    cd += (1.0 + 25.0 * diff).ln();
+                }
+                // Path 5: per-band weighted phase deviation (Benetos & Stylianou
+                // 2010 family — zero neighbour-bin max filtering / no SuperFlux).
+                if k >= b1 && mag > PD_MAG_FLOOR {
+                    let band = if k < b2 { 1 } else { 2 };
+                    let d2 = princarg(phi - 2.0 * self.prev_phi[k] + self.prev2_phi[k]).abs();
+                    let w = (1.0 + 35.0 * mag).ln();
+                    pd_wsum[band] += w;
+                    if mag >= self.prev_mag[k] * 0.90 {
+                        pd_acc[band] += w * d2;
+                        if d2 > PD_DEV_ANGLE_MIN && mag > PD_DEV_MAG_FLOOR {
+                            pd_dev_bins[band] += 1;
+                        }
+                    }
+                }
             }
             self.prev2_phi[k] = self.prev_phi[k];
             self.prev_phi[k] = phi;
             self.prev_mag[k] = mag;
         }
         self.cd_frames += 1;
+
+        let mut pd = [0.0_f32; 3];
+        for b in 1..3 {
+            let (lo, hi) = pd_ranges[b];
+            if self.cd_frames >= 3 && pd_wsum[b] > 0.05 {
+                pd[b] = pd_acc[b] / ((hi - lo) as f32).sqrt();
+            }
+        }
 
         // Effective onset time aligns with the leading edge of the new hop.
         let hop_dur = FFT_HOP as f64 / f64::from(self.sample_rate.max(1));
@@ -375,19 +504,62 @@ impl BandAnalyzer {
             }
         }
 
-        // Push `prev_cd` into the sliding median history after evaluating it so
-        // the peak itself does not bias its own baseline.
+        // Path 5 per-band peak-picking (mid/high bands 1..3, where the 2048-pt
+        // STFT has enough independent bins — 109 and 255 vs only 5 in <160 Hz —
+        // to separate genuine multi-partial phase resets from single-lobe rumble):
+        // arm a pending phase peak when a sharp multi-bin phase deviation spikes
+        // above its local 20-hop median.
+        if self.cd_frames >= 4 {
+            for b in 1..3 {
+                if self.pd_hist_len[b] >= 12 {
+                    let is_pk = self.prev_pd[b] > self.prev2_pd[b] && self.prev_pd[b] >= pd[b];
+                    if is_pk && self.prev_pd_dev_bins[b] >= PD_MIN_DEV_BINS[b] {
+                        let med = slice_median(&self.pd_hist[b][..self.pd_hist_len[b]]);
+                        if med <= PD_MAX_BACKGROUND_MED
+                            && self.prev_pd[b] >= PD_MIN_VAL[b]
+                            && self.prev_pd[b] > med * PD_MED_MULT + PD_MED_ADD
+                        {
+                            let pk = PendingPhasePeak {
+                                at: self.prev_cd_time,
+                                excess: (self.prev_pd[b] - med).max(0.0),
+                                peak_val: self.prev_pd[b],
+                                foot_band: self.prev_bands[b],
+                            };
+                            if self.pending_phase[b].is_none_or(|prev| {
+                                pk.at - prev.at > PD_CONFIRM_WINDOW_SECONDS
+                                    || pk.excess > prev.excess
+                            }) {
+                                self.pending_phase[b] = Some(pk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Push `prev_cd` and `prev_pd` into their sliding median histories
+        // after evaluating them so peaks never bias their own baselines.
         if self.cd_frames >= 3 {
             self.cd_hist[self.cd_hist_idx] = self.prev_cd;
             self.cd_hist_idx = (self.cd_hist_idx + 1) % CD_HIST_LEN;
             if self.cd_hist_len < CD_HIST_LEN {
                 self.cd_hist_len += 1;
             }
+            for b in 1..3 {
+                self.pd_hist[b][self.pd_hist_idx[b]] = self.prev_pd[b];
+                self.pd_hist_idx[b] = (self.pd_hist_idx[b] + 1) % CD_HIST_LEN;
+                if self.pd_hist_len[b] < CD_HIST_LEN {
+                    self.pd_hist_len[b] += 1;
+                }
+            }
         }
 
         self.prev2_cd = self.prev_cd;
         self.prev_cd = cd;
         self.prev_cd_time = cur_time;
+        self.prev2_pd = self.prev_pd;
+        self.prev_pd = pd;
+        self.prev_pd_dev_bins = pd_dev_bins;
 
         candidate
     }
@@ -415,6 +587,15 @@ fn env_alpha(tau_seconds: f32, sample_rate: f32) -> f32 {
 
 fn log_compress(x: f32) -> f32 {
     (1.0 + LOG_GAIN * x.max(0.0)).ln()
+}
+
+/// Principal argument wrapping phase angle into `(-PI, PI]`.
+fn princarg(x: f32) -> f32 {
+    let mut r = (x + PI) % TAU;
+    if r < 0.0 {
+        r += TAU;
+    }
+    r - PI
 }
 
 fn slice_median(slice: &[f32]) -> f32 {
@@ -778,7 +959,83 @@ impl Analyzer for BandAnalyzer {
                     if self.last_any_onset_at.is_none_or(|t| soft_time > t) {
                         self.last_any_onset_at = Some(soft_time);
                     }
+                    fired_lane[1] = true;
                 }
+            }
+        }
+
+        // Path 5: Per-band weighted phase-deviation soft-attack channel.
+        // Engages when classic band-energy onset detection is quiet/saturated
+        // (`ENERGY_SATURATED_SECONDS`), confirming pending phase-deviation
+        // peaks once band energy exhibits a gentle positive swell (below
+        // classic 2.0x energy thresholds, above flat-envelope drones/monophonic
+        // legato), emitting into the exact same 3-lane refractory discipline
+        // so one beat stays one beat.
+        #[cfg(test)]
+        let phase_enabled = self.phase_lane_enabled;
+        #[cfg(not(test))]
+        let phase_enabled = true;
+
+        let pd_energy_saturated = phase_enabled
+            && self
+                .last_energy_onset_at
+                .is_none_or(|t| block.start - t >= ENERGY_SATURATED_SECONDS);
+        for lane in 1..3 {
+            if fired_lane[lane] || !pd_energy_saturated {
+                self.pending_phase[lane] = None;
+                continue;
+            }
+            let Some(pending) = self.pending_phase[lane] else {
+                continue;
+            };
+            let age = block.start - pending.at;
+            if age > PD_CONFIRM_WINDOW_SECONDS {
+                self.pending_phase[lane] = None;
+                continue;
+            }
+            let energy = bands[lane];
+            let avg = self.recent_avg[lane];
+            let slow_r = self.slow_rms[lane];
+            let floor = NOISE_FLOOR[lane];
+            let warmed_up = self.active_seconds[lane] >= DRONE_WARMUP_SECONDS;
+            let over_avg = avg <= 1e-6 || energy >= avg * PD_OVER_AVG_MIN;
+            let over_slow = slow_r <= 1e-6 || energy >= slow_r * PD_OVER_SLOW_MIN;
+            let dominant = energy >= rms * PD_BAND_DOMINANCE_MIN[lane];
+            let rising = energy > self.prev_bands[lane] * PD_RISE_OVER_PREV_MIN
+                || energy > pending.foot_band * PD_RISE_OVER_FOOT_MIN;
+            if warmed_up && energy >= floor && over_avg && over_slow && dominant && rising {
+                // Align to the phase-deviation peak (`pending.at`) clamped
+                // monotonically so swell-confirmation lag never adds jitter and
+                // cross-lane consumers never discard a soft attack.
+                let onset_time = self
+                    .last_any_onset_at
+                    .map_or(pending.at, |last| pending.at.max(last));
+                let refractory_clear = self.last_onset_at[lane]
+                    .is_none_or(|last| onset_time - last >= REFRACTORY_SECONDS);
+                if refractory_clear {
+                    // Keep soft-attack strength strictly below hard energy
+                    // transients so accented primary beats always dominate
+                    // metrical-level arbitration on mixed tracks (e.g. piano)
+                    // while pure soft-attack passages still lock cleanly.
+                    let mag_scale = energy / (energy + 0.15);
+                    let pd_norm = (pending.excess / (pending.peak_val + 0.6)).clamp(0.0, 1.0);
+                    let strength = (0.24 * pd_norm * mag_scale).clamp(0.08, 0.24);
+                    onsets.push(Onset {
+                        at: onset_time,
+                        lane: lane as u8,
+                        strength,
+                    });
+                    #[cfg(test)]
+                    {
+                        self.phase_onsets_emitted += 1;
+                    }
+                    self.last_onset_at[lane] = Some(onset_time);
+                    if self.last_any_onset_at.is_none_or(|t| onset_time > t) {
+                        self.last_any_onset_at = Some(onset_time);
+                    }
+                    fired_lane[lane] = true;
+                }
+                self.pending_phase[lane] = None;
             }
         }
 
@@ -1031,6 +1288,203 @@ mod tests {
         assert!(
             pulse_hits.len() >= 5,
             "expected drone pulses to trigger lane-0 onsets, got {pulse_hits:?}"
+        );
+    }
+
+    #[test]
+    fn phase_lane_catches_soft_attack_swell_that_energy_lanes_miss() {
+        use crate::onset_tempo::TempoDecision;
+
+        // Construct a 16-second slow-attack bowed-string ensemble progression
+        // (cellos/violas, partials in 180–2200 Hz) at 100 BPM (period = 0.60 s)
+        // riding over a continuous soft string pad bed. Each chord enters with
+        // a smooth 180 ms raised-cosine bow swell so mid-band energy swells
+        // gently (~1.45–1.65x over its 250 ms average, strictly below the 2.0x
+        // energy-lane threshold and too smooth for sharp flux), while the
+        // entering partials produce clear multi-bin phase resets.
+        let sr = 44100_u32;
+        let total = ((sr as usize) * 16 / 1024) * 1024;
+        let mut pcm = vec![0.0_f32; total];
+        let chords = [
+            [261.63_f32, 392.00, 523.25, 783.99],
+            [293.66, 440.00, 587.33, 880.00],
+        ];
+        // Continuous soft ambient string bed keeping energy ratios gentle
+        // (~1.35–1.55x, strictly below the 2.0x energy lane) while leaving
+        // multi-partial bow attacks clearly visible in phase deviation.
+        for (i, s) in pcm.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let fade = (t / 0.25).min(1.0);
+            *s = ((TAU * 220.00 * t).sin() * 0.078
+                + (TAU * 329.63 * t).sin() * 0.068
+                + (TAU * 659.25 * t).sin() * 0.050
+                + (TAU * 3600.0 * t).sin() * 0.055)
+                * fade;
+        }
+        // Smooth bowed-string swells every 0.60 s (100.0 BPM) with a slow
+        // 130 ms linear bow swell, sawtooth-like string harmonics (1/h rolloff
+        // across 250–2200 Hz), and faint smooth bow-hair rosin engage during
+        // the first 50 ms: per-block log-flux stays gentle (below the flux and
+        // pulse gates) and band energy stays well below the 2.0x energy gate,
+        // while entering partials + bow friction produce crisp multi-bin phase
+        // resets ahead of each gentle swell.
+        let mut lcg: u32 = 0x1234_5678;
+        let mut rosin_lp = 0.0_f32;
+        for k in 0..24 {
+            let t0 = 1.0 + k as f32 * 0.60;
+            let ch = chords[k % chords.len()];
+            let i0 = (t0 * sr as f32) as usize;
+            let dur = (0.56 * sr as f32) as usize;
+            for j in 0..dur {
+                if i0 + j >= pcm.len() {
+                    break;
+                }
+                let dt = j as f32 / sr as f32;
+                let env = if dt < 0.13 {
+                    dt / 0.13
+                } else {
+                    (-(dt - 0.13) * 6.0).exp()
+                };
+                let mut v = 0.0_f32;
+                for (vi, &f0) in ch.iter().enumerate() {
+                    for h in 1..=5 {
+                        let f = f0 * h as f32;
+                        if (250.0..2200.0).contains(&f) {
+                            let phase_offset = (k * 7 + vi * 3 + h) as f32;
+                            v += (TAU * f * dt + phase_offset).sin() * (0.060 / h as f32);
+                        }
+                    }
+                }
+                // Faint mid-band bow-hair rosin friction (smooth envelope,
+                // invisible to energy/flux/pulse lanes, while resetting
+                // mid-band phase trajectories cleanly).
+                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = (lcg >> 9) as f32 / ((1_u32 << 23) as f32) * 2.0 - 1.0;
+                rosin_lp += 0.25 * (u - rosin_lp);
+                let rosin_env = if dt < 0.05 { (PI * dt / 0.05).sin() } else { 0.0 };
+                let rosin = rosin_lp * 0.08 * rosin_env;
+                pcm[i0 + j] += v * env + rosin;
+            }
+        }
+
+        // 1. Without the phase lane (energy/flux/pulse/tail lanes only), the
+        //    soft swells are missed and TempoDecision abstains.
+        let mut energy_only = BandAnalyzer::without_phase_lane();
+        let mut energy_dec = TempoDecision::new();
+        let mut energy_hits_after_lead = Vec::new();
+        for (idx, chunk) in pcm.chunks(1024).enumerate() {
+            let start = (idx * 1024) as f64 / f64::from(sr);
+            let frame = energy_only.analyze(&PcmBlock {
+                start,
+                sample_rate: sr,
+                channels: 1,
+                samples: chunk.to_vec(),
+            });
+            for o in &frame.onsets {
+                if o.at >= 1.5 {
+                    energy_hits_after_lead.push(*o);
+                }
+            }
+            energy_dec.push(&frame);
+        }
+        assert!(
+            energy_hits_after_lead.is_empty(),
+            "energy/flux lanes should miss slow bowed-string swells, got {energy_hits_after_lead:?}"
+        );
+        assert!(
+            energy_dec.current().is_none(),
+            "TempoDecision without phase lane should abstain on slow swells, got {:?}",
+            energy_dec.current()
+        );
+
+        // 2. With the phase lane enabled, the swells are caught cleanly and
+        //    TempoDecision locks accurately to 100.0 BPM.
+        let mut with_phase = BandAnalyzer::new();
+        let mut phase_dec = TempoDecision::new();
+        let mut phase_hits_after_lead = Vec::new();
+        for (idx, chunk) in pcm.chunks(1024).enumerate() {
+            let start = (idx * 1024) as f64 / f64::from(sr);
+            let frame = with_phase.analyze(&PcmBlock {
+                start,
+                sample_rate: sr,
+                channels: 1,
+                samples: chunk.to_vec(),
+            });
+            for o in &frame.onsets {
+                if o.at >= 1.5 {
+                    phase_hits_after_lead.push(o.at);
+                }
+            }
+            phase_dec.push(&frame);
+        }
+        assert!(
+            with_phase.phase_onsets_emitted >= 15,
+            "expected phase lane to catch soft-attack swells, emitted {}",
+            with_phase.phase_onsets_emitted
+        );
+        assert!(
+            phase_hits_after_lead.len() >= 15,
+            "expected >= 15 soft-attack onsets after lead-in, got {}",
+            phase_hits_after_lead.len()
+        );
+        let locked = phase_dec
+            .current()
+            .expect("TempoDecision should lock on phase-lane soft-attack swells");
+        assert!(
+            (locked.bpm - 100.0).abs() <= 2.0,
+            "expected ~100.0 BPM (±2.0) on soft-attack swells, got {:.2} BPM",
+            locked.bpm
+        );
+    }
+
+    #[test]
+    fn phase_lane_stays_silent_on_steady_state_held_chord() {
+        // Steady-state polyphonic held chord spanning both mid (160–2500 Hz)
+        // and high (2500–8000 Hz) bands, smoothly faded in over 150 ms and
+        // held constant with zero attacks for 6 seconds. Constant sinusoidal
+        // frequencies have zero second-order phase deviation once settled, so
+        // the phase lane must stay completely silent.
+        let sr = 44100_u32;
+        let total = (sr as usize) * 6;
+        let freqs = [
+            220.0_f32, 277.18, 329.63, 415.30, 440.0, 659.25, 880.0, 1318.51, 3296.28,
+        ];
+        let mut chord = vec![0.0_f32; total];
+        for (i, s) in chord.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            let env = (t / 0.15).min(1.0);
+            let mut v = 0.0_f32;
+            for (idx, &f) in freqs.iter().enumerate() {
+                v += (TAU * f * t + idx as f32 * 0.7).sin() * (0.08 / (1.0 + idx as f32 * 0.2));
+            }
+            *s = v * env;
+        }
+
+        let mut analyzer = BandAnalyzer::new();
+        let mut onsets_after_fade = Vec::new();
+        for (idx, chunk) in chord.chunks(1024).enumerate() {
+            let start = (idx * 1024) as f64 / f64::from(sr);
+            let frame = analyzer.analyze(&PcmBlock {
+                start,
+                sample_rate: sr,
+                channels: 1,
+                samples: chunk.to_vec(),
+            });
+            for o in frame.onsets {
+                if o.at >= 0.8 {
+                    onsets_after_fade.push(o);
+                }
+            }
+        }
+
+        assert_eq!(
+            analyzer.phase_onsets_emitted, 0,
+            "phase lane must stay silent on steady-state held chord, emitted {}",
+            analyzer.phase_onsets_emitted
+        );
+        assert!(
+            onsets_after_fade.is_empty(),
+            "held chord must produce no onsets after fade-in, got {onsets_after_fade:?}"
         );
     }
 }
