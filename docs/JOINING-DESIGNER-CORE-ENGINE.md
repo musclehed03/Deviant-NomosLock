@@ -1,7 +1,7 @@
-# Joining contract — Designer Core-Engine
+# Joining contract — Designer Core-Engine™
 
 Decided by Sonja Kelley, 2026-12-21. This document is the contract between
-Deviant NomosLock Engine (the brain), the Deviant Multimedia Engine (the hands), and
+Deviant NomosLock™ Engine (the brain), the Deviant Multimedia Engine™ (the hands), and
 their combined product. It lives in this repo because Deviant NomosLock is the half
 with the strictest hygiene rules; the same rules are binding on the other two
 repos.

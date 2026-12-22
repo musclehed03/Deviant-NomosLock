@@ -2,7 +2,7 @@
 
 [github.com/musclehed03](https://github.com/musclehed03) · [dollhousedeviants.com](https://dollhousedeviants.com)
 
-# Deviant NomosLock Engine
+# Deviant NomosLock™ Engine
 
 The shared beat and audio-intelligence core for Dollhouse Deviants
 instruments — one Rust engine that every host binds to, so tempo, phase,
@@ -27,7 +27,7 @@ EQ truth, key, and DJ mixing logic are written once and proven once.
 
 ## Brain, not hands
 
-Deviant NomosLock *reads and decides*. The **Deviant Multimedia Engine** *executes*:
+Deviant NomosLock *reads and decides*. The **Deviant Multimedia Engine™** *executes*:
 EQ/gain application, crossfade and tempo-adjust execution, upscaling,
 bit-perfect output. Both are Rust and share this crate's types. Deviant NomosLock
 also verifies the Multimedia Engine — its measurements prove whether

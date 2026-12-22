@@ -1,4 +1,4 @@
-# Deviant NomosLock Engine — Architecture v1 (2026-12-19)
+# Deviant NomosLock™ Engine — Architecture v1 (2026-12-19)
 
 Decisions locked by Sonja, 2026-12-19. This replaces the v0 spec; the open
 decisions from v0 are all closed below.
@@ -31,7 +31,7 @@ decisions from v0 are all closed below.
   the performer's override.
 - **Musical key detection: in v1, prior to shipping.** Required for harmonic
   mixing in the DJ planner; it is a ship gate, not a post-v1 extra.
-- **Brain / hands split with the Deviant Multimedia Engine (DME):**
+- **Brain / hands split with the Deviant Multimedia Engine™ (DME):**
   Deviant NomosLock is the *brain* — it reads audio and decides. DME is the *hands* —
   it executes: EQ/gain application, crossfade and tempo-adjust execution,
   upscaling, bit-perfect output. Both are Rust; they share the types defined

@@ -1,4 +1,4 @@
-# AGENTS.md — Deviant NomosLock Engine
+# AGENTS.md — Deviant NomosLock™ Engine
 
 ## Scope
 Applies to this entire repository unless a deeper `AGENTS.md` overrides it.
@@ -10,7 +10,7 @@ clock, cue scheduling, latency calibration, full-band spectrum and
 true-quality measurement, musical key detection, and DJ beatmatch planning.
 It is a *brain* (analysis + decisions), not hands: audio execution
 (EQ/gain application, crossfade execution, upscaling, bit-perfect output)
-belongs to the Deviant Multimedia Engine. See `docs/ARCHITECTURE.md` —
+belongs to the Deviant Multimedia Engine™. See `docs/ARCHITECTURE.md` —
 all v1 decisions there are locked by Sonja (2026-12-19); do not reopen
 them without her.
 

@@ -1,8 +1,8 @@
-# Deviant NomosLock Engine — v1 API stability
+# Deviant NomosLock™ Engine — v1 API stability
 
 **Frozen 2026-12-21 by Sonja's decision.** This is the v1.0.0 contract
 surface: the types and entry points consumers (Le'DeviantScope, the Deviant
-Multimedia Engine, Designer Core-Engine, future hosts) may pin against.
+Multimedia Engine, Designer Core-Engine™, future hosts) may pin against.
 Per `docs/JOINING-DESIGNER-CORE-ENGINE.md` rule 4, this pass was owed at the
 freeze; this document is it.
 
